@@ -1,0 +1,102 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    color-scheme: dark;
+  }
+
+  html, body {
+    font-family: 'Tajawal', 'Cairo', system-ui, -apple-system, 'Apple Color Emoji', 'Segoe UI Emoji', 'Noto Color Emoji', 'Android Emoji', sans-serif;
+    background-color: #000000;
+    color: #f4f4f5;
+    overscroll-behavior-y: contain;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: 'Cairo', 'Tajawal', system-ui, -apple-system, 'Apple Color Emoji', 'Segoe UI Emoji', 'Noto Color Emoji', 'Android Emoji', sans-serif;
+  }
+
+  .emoji-native {
+    font-family: 'Apple Color Emoji', 'Segoe UI Emoji', 'Noto Color Emoji', 'Android Emoji', system-ui, sans-serif;
+    font-style: normal;
+  }
+
+  .font-mono-num {
+    font-family: 'JetBrains Mono', monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .story-font-modern {
+    font-family: 'Cairo', 'Tajawal', system-ui, 'Apple Color Emoji', 'Segoe UI Emoji', 'Noto Color Emoji', 'Android Emoji', sans-serif;
+  }
+
+  .story-font-classic {
+    font-family: 'Amiri', Georgia, serif, 'Apple Color Emoji', 'Segoe UI Emoji', 'Noto Color Emoji', 'Android Emoji';
+  }
+
+  .story-font-poster {
+    font-family: 'Lalezar', 'Cairo', cursive, 'Apple Color Emoji', 'Segoe UI Emoji', 'Noto Color Emoji', 'Android Emoji';
+  }
+
+  .story-font-strong {
+    font-family: 'Changa', 'Cairo', sans-serif, 'Apple Color Emoji', 'Segoe UI Emoji', 'Noto Color Emoji', 'Android Emoji';
+  }
+
+  .story-font-kufi {
+    font-family: 'Reem Kufi', 'Cairo', sans-serif, 'Apple Color Emoji', 'Segoe UI Emoji', 'Noto Color Emoji', 'Android Emoji';
+  }
+
+  .story-font-typewriter {
+    font-family: 'IBM Plex Sans Arabic', 'JetBrains Mono', monospace, 'Apple Color Emoji', 'Segoe UI Emoji', 'Noto Color Emoji', 'Android Emoji';
+  }
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+@keyframes heartPop {
+  0% { transform: scale(0.3); opacity: 0; }
+  35% { transform: scale(1.18); opacity: 1; }
+  65% { transform: scale(0.95); opacity: 1; }
+  100% { transform: scale(1.08); opacity: 0; }
+}
+
+.animate-heart-pop {
+  animation: heartPop 0.78s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes floatUp {
+  0% {
+    transform: translateY(0) scale(0.7) rotate(0deg);
+    opacity: 0;
+  }
+  15% {
+    opacity: 1;
+    transform: translateY(-30px) scale(1.1) rotate(-8deg);
+  }
+  100% {
+    transform: translateY(-340px) scale(0.9) rotate(14deg);
+    opacity: 0;
+  }
+}
+
+.animate-float-up {
+  animation: floatUp 2.2s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes giftBanner {
+  0% { transform: translateX(40px) scale(0.9); opacity: 0; }
+  12% { transform: translateX(0) scale(1); opacity: 1; }
+  85% { transform: translateX(0) scale(1); opacity: 1; }
+  100% { transform: translateX(-20px) scale(0.96); opacity: 0; }
+}
+
+.animate-gift-banner {
+  animation: giftBanner 3.4s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}

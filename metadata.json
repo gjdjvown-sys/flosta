@@ -1,0 +1,6 @@
+{
+  "name": "فلوستا - Flosta",
+  "description": "منصة تواصل اجتماعي متكاملة باللغة العربية للتصوير، الريلز، المحادثات الفورية، البث المباشر، والمحفظة الرقمية.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
