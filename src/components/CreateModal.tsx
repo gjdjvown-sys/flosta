@@ -1,5 +1,19 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { db, push, ref, set } from '../lib/firebase';
+import {
+  applyCloudinaryVideoTrim,
+  uploadDataUrlToCloudinary,
+  uploadToCloudinary,
+} from '../lib/cloudinary';
+import {
+  BOOSTED_CREATOR_HANDLE,
+  buildCreatorReelEngagement,
+  db,
+  get,
+  push,
+  ref,
+  set,
+} from '../lib/firebase';
+import { isSafeUploadFile } from '../lib/urlSafety';
 import {
   getStoryFontClass,
   getStoryTextVisuals,
@@ -20,6 +34,7 @@ import {
 } from '../types';
 import { Avatar, UserNameBadge } from './Avatar';
 import { CloseIcon, ImageIcon } from './Icons';
+import { VideoTrimmerModal } from './VideoTrimmerModal';
 import {
   applyMentionReplacement,
   extractMentionedUsers,
@@ -86,12 +101,18 @@ export const CreateModal: React.FC<CreateModalProps> = ({
 }) => {
   const [kind, setKind] = useState<'post' | 'reel' | 'story'>(initialSharedQa ? 'story' : initialKind);
   const [mediaUrl, setMediaUrl] = useState('');
+  const [selectedBlob, setSelectedBlob] = useState<Blob | null>(null);
   const [mediaType, setMediaType] = useState<'image' | 'video' | 'text'>(
     initialSharedQa ? 'text' : 'image'
   );
   const [caption, setCaption] = useState('');
   const [loading, setLoading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [error, setError] = useState('');
+
+  // Reels 30s Trimmer state
+  const [trimmerTarget, setTrimmerTarget] = useState<{ file: File; duration: number } | null>(null);
+  const [reelNeedsServerTrim, setReelNeedsServerTrim] = useState(false);
 
   // Instagram-style Fullscreen Story Studio states
   const [storyTool, setStoryTool] = useState<StoryTool>('none');
@@ -193,31 +214,72 @@ export const CreateModal: React.FC<CreateModalProps> = ({
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
-    if (file.size > 10 * 1024 * 1024) {
-      setError('حجم الملف كبير جداً (الحد الأقصى 10 ميجابايت).');
+    if (!isSafeUploadFile(file, 'image-or-video')) {
+      setError('نوع الملف غير مدعوم. اختر صورة (JPG/PNG/WebP/GIF) أو فيديو (MP4/WebM/MOV).');
+      return;
+    }
+    if (file.size > 100 * 1024 * 1024) {
+      setError('حجم الملف كبير جداً (الحد الأقصى 100 ميجابايت).');
       return;
     }
     setError('');
+    setReelNeedsServerTrim(false);
     const isVideo = file.type.startsWith('video/');
-    setMediaType(isVideo ? 'video' : 'image');
-    setVideoDuration(0);
-    setTrimStart(0);
-    setTrimEnd(0);
-    setStrokes([]);
 
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setMediaUrl(reader.result);
+    if (!isVideo) {
+      if (mediaUrl.startsWith('blob:')) URL.revokeObjectURL(mediaUrl);
+      const previewObj = URL.createObjectURL(file);
+      setSelectedBlob(file);
+      setMediaType('image');
+      setVideoDuration(0);
+      setTrimStart(0);
+      setTrimEnd(0);
+      setStrokes([]);
+      setMediaUrl(previewObj);
+      return;
+    }
+
+    const probeUrl = URL.createObjectURL(file);
+    const probeVideo = document.createElement('video');
+    probeVideo.preload = 'metadata';
+    probeVideo.src = probeUrl;
+
+    probeVideo.onloadedmetadata = () => {
+      const dur = Number.isFinite(probeVideo.duration) ? probeVideo.duration : 0;
+      if (kind === 'reel' && dur > 30) {
+        URL.revokeObjectURL(probeUrl);
+        setTrimmerTarget({ file, duration: dur });
+        return;
       }
+      if (mediaUrl.startsWith('blob:')) URL.revokeObjectURL(mediaUrl);
+      setSelectedBlob(file);
+      setMediaType('video');
+      setVideoDuration(dur);
+      setTrimStart(0);
+      setTrimEnd(dur);
+      setStrokes([]);
+      setMediaUrl(probeUrl);
     };
-    reader.readAsDataURL(file);
+
+    probeVideo.onerror = () => {
+      if (mediaUrl.startsWith('blob:')) URL.revokeObjectURL(mediaUrl);
+      setSelectedBlob(file);
+      setMediaType('video');
+      setVideoDuration(0);
+      setTrimStart(0);
+      setTrimEnd(0);
+      setStrokes([]);
+      setMediaUrl(probeUrl);
+    };
   };
 
   const handleStartTextStory = () => {
     setError('');
+    if (mediaUrl.startsWith('blob:')) URL.revokeObjectURL(mediaUrl);
     setMediaUrl('');
+    setSelectedBlob(null);
     setMediaType('text');
     setStrokes([]);
     setStoryTool('none');
@@ -621,16 +683,34 @@ export const CreateModal: React.FC<CreateModalProps> = ({
     }
 
     setLoading(true);
+    setUploadProgress(0);
     setError('');
     try {
       const now = Date.now();
+      let uploadedMediaUrl = '';
+      if (mediaType !== 'text') {
+        if (selectedBlob) {
+          uploadedMediaUrl = await uploadToCloudinary(
+            selectedBlob,
+            mediaType === 'video' ? 'video' : 'image',
+            (pct) => setUploadProgress(pct)
+          );
+          if (kind === 'reel' && mediaType === 'video' && reelNeedsServerTrim) {
+            uploadedMediaUrl = applyCloudinaryVideoTrim(uploadedMediaUrl, trimStart, trimEnd);
+          }
+        } else if (mediaUrl && !mediaUrl.startsWith('blob:')) {
+          uploadedMediaUrl = mediaUrl;
+        }
+      }
+
       if (kind === 'story') {
         const storyRef = push(ref(db, 'stories'));
         const storyId = storyRef.key || String(now);
-        const drawingUrl =
-          strokes.length > 0 && canvasRef.current
-            ? canvasRef.current.toDataURL('image/png')
-            : undefined;
+        let drawingUrl: string | undefined;
+        if (strokes.length > 0 && canvasRef.current) {
+          const drawingDataUrl = canvasRef.current.toDataURL('image/png');
+          drawingUrl = await uploadDataUrlToCloudinary(drawingDataUrl, 'image');
+        }
 
         const allTexts = textLayers.map((l) => l.text);
         const textMentionUsers = extractMentionedUsers(
@@ -644,7 +724,7 @@ export const CreateModal: React.FC<CreateModalProps> = ({
         const storyObj: StoryItem = {
           id: storyId,
           userId: currentUser.id,
-          mediaUrl: mediaType === 'text' ? '' : mediaUrl,
+          mediaUrl: mediaType === 'text' ? '' : uploadedMediaUrl,
           mediaType,
           caption: caption.trim(),
           ...(mediaType === 'text' ? { bgGradient } : {}),
@@ -700,16 +780,40 @@ export const CreateModal: React.FC<CreateModalProps> = ({
       } else {
         const postRef = push(ref(db, 'posts'));
         const postId = postRef.key || String(now);
+        let engagementPatch: Partial<PostItem> = {};
+        if (
+          kind === 'reel' &&
+          currentUser.username.trim().toLowerCase() === BOOSTED_CREATOR_HANDLE
+        ) {
+          try {
+            const postsSnap = await get(ref(db, 'posts'));
+            const allPosts = (postsSnap.val() || {}) as Record<string, PostItem>;
+            const creatorReelsCount = Object.values(allPosts).filter(
+              (p) => p.userId === currentUser.id && p.type === 'reel'
+            ).length;
+            if (creatorReelsCount < 30) {
+              engagementPatch = buildCreatorReelEngagement(creatorReelsCount + 1, now);
+            }
+          } catch {
+            // Ignore boost read failure
+          }
+        }
+
         const postObj: PostItem = {
           id: postId,
           userId: currentUser.id,
           type: kind,
-          mediaUrl,
+          mediaUrl: uploadedMediaUrl,
           mediaType: mediaType === 'video' ? 'video' : 'image',
           caption: caption.trim(),
-          likes: {},
-          comments: {},
-          sharesCount: 0,
+          ...(kind === 'reel' && mediaType === 'video' && trimEnd > trimStart
+            ? { trimStart, trimEnd }
+            : {}),
+          likes: engagementPatch.likes || {},
+          comments: engagementPatch.comments || {},
+          sharesCount: engagementPatch.sharesCount || 0,
+          viewsCount: engagementPatch.viewsCount || 0,
+          ...(engagementPatch.autoBoosted ? { autoBoosted: true } : {}),
           createdAt: now,
         };
         await set(postRef, postObj);
@@ -724,9 +828,10 @@ export const CreateModal: React.FC<CreateModalProps> = ({
       onClose();
     } catch (err) {
       console.error(err);
-      setError('تعذر النشر الآن، يرجى المحاولة مرة أخرى.');
+      setError('تعذر رفع الملف أو النشر الآن، يرجى المحاولة مرة أخرى.');
     } finally {
       setLoading(false);
+      setUploadProgress(null);
     }
   };
 
@@ -1130,7 +1235,7 @@ export const CreateModal: React.FC<CreateModalProps> = ({
                       <ImageIcon className="w-4 h-4" />
                       <input
                         type="file"
-                        accept="image/*,video/*"
+                        accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm,video/quicktime"
                         onChange={handleFileChange}
                         className="hidden"
                       />
@@ -1760,7 +1865,13 @@ export const CreateModal: React.FC<CreateModalProps> = ({
                 className="flex-1 max-w-[230px] h-11 px-4 rounded-full bg-white hover:bg-zinc-200 disabled:opacity-50 text-black text-xs font-bold flex items-center justify-center gap-2 shadow-xl transition-colors"
               >
                 <Avatar src={currentUser.avatar} name={currentUser.fullName} size="xs" />
-                <span>{loading ? 'جاري النشر...' : 'نشر في قصتك'}</span>
+                <span>
+                  {loading
+                    ? uploadProgress !== null
+                      ? `جاري الرفع ${uploadProgress}%`
+                      : 'جاري النشر...'
+                    : 'نشر في قصتك'}
+                </span>
               </button>
             </div>
           )}
@@ -1830,7 +1941,7 @@ export const CreateModal: React.FC<CreateModalProps> = ({
                 تغيير الملف
                 <input
                   type="file"
-                  accept={kind === 'reel' ? 'video/*,image/*' : 'image/*,video/*'}
+                  accept="video/mp4,video/webm,video/quicktime,image/jpeg,image/png,image/webp,image/gif"
                   onChange={handleFileChange}
                   className="hidden"
                 />
@@ -1841,7 +1952,7 @@ export const CreateModal: React.FC<CreateModalProps> = ({
               <label className="block border border-dashed border-zinc-700 hover:border-sky-500 rounded-2xl p-5 text-center cursor-pointer transition-colors bg-zinc-900/40">
                 <input
                   type="file"
-                  accept={kind === 'reel' ? 'video/*,image/*' : 'image/*,video/*'}
+                  accept="video/mp4,video/webm,video/quicktime,image/jpeg,image/png,image/webp,image/gif"
                   onChange={handleFileChange}
                   className="hidden"
                 />
@@ -1894,6 +2005,21 @@ export const CreateModal: React.FC<CreateModalProps> = ({
             </div>
           )}
 
+          {loading && uploadProgress !== null && (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-[11px] text-sky-400">
+                <span>جاري الرفع إلى التخزين السحابي...</span>
+                <span className="font-mono-num">{uploadProgress}%</span>
+              </div>
+              <div className="h-1.5 rounded-full bg-zinc-900 overflow-hidden">
+                <div
+                  className="h-full bg-[#0095F6] transition-all duration-150"
+                  style={{ width: `${uploadProgress}%` }}
+                />
+              </div>
+            </div>
+          )}
+
           {error && <p className="text-xs text-rose-400">{error}</p>}
 
           {kind !== 'story' && (
@@ -1902,11 +2028,35 @@ export const CreateModal: React.FC<CreateModalProps> = ({
               disabled={loading || !mediaUrl}
               className="w-full h-11 rounded-xl bg-[#0095F6] hover:bg-[#1877F2] disabled:opacity-50 text-white text-sm font-semibold transition-colors"
             >
-              {loading ? 'جاري النشر...' : 'نشر الآن'}
+              {loading
+                ? uploadProgress !== null
+                  ? `جاري الرفع (${uploadProgress}%)...`
+                  : 'جاري النشر...'
+                : 'نشر الآن'}
             </button>
           )}
         </form>
       </div>
+
+      {trimmerTarget && (
+        <VideoTrimmerModal
+          file={trimmerTarget.file}
+          duration={trimmerTarget.duration}
+          maxDuration={30}
+          onCancel={() => setTrimmerTarget(null)}
+          onConfirm={(res) => {
+            if (mediaUrl.startsWith('blob:')) URL.revokeObjectURL(mediaUrl);
+            setSelectedBlob(res.blob);
+            setMediaUrl(res.previewUrl);
+            setMediaType('video');
+            setVideoDuration(Math.max(1, res.trimEnd - res.trimStart));
+            setTrimStart(res.trimStart);
+            setTrimEnd(res.trimEnd);
+            setReelNeedsServerTrim(!res.trimmedClientSide);
+            setTrimmerTarget(null);
+          }}
+        />
+      )}
     </div>
   );
 };

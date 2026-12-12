@@ -1,9 +1,12 @@
 import React, { useRef, useState } from 'react';
+import { formatCompactNumber, isPrimaryAdminUser } from '../lib/firebase';
+import { sanitizeMediaUrl } from '../lib/urlSafety';
 import { FlostaUser, PostItem } from '../types';
 import { Avatar, UserNameBadge } from './Avatar';
 import {
   BookmarkIcon,
   CommentIcon,
+  EyeIcon,
   HeartIcon,
   MoreDotsIcon,
   ShareIcon,
@@ -25,6 +28,8 @@ interface PostCardProps {
   onBlockUser: (targetUserId: string) => void;
   onOpenStory: (userId: string) => void;
   onOpenProfile: (userId: string) => void;
+  onDeletePost?: (post: PostItem) => void;
+  onRecordView?: (post: PostItem) => void;
 }
 
 export const PostCard: React.FC<PostCardProps> = ({
@@ -42,13 +47,21 @@ export const PostCard: React.FC<PostCardProps> = ({
   onBlockUser,
   onOpenStory,
   onOpenProfile,
+  onDeletePost,
+  onRecordView,
 }) => {
   const [showHeartAnim, setShowHeartAnim] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const lastTapRef = useRef<number>(0);
+  const canDelete = Boolean(
+    onDeletePost &&
+      (post.userId === currentUser.id || isPrimaryAdminUser(currentUser))
+  );
 
   const likesCount = Object.keys(post.likes || {}).length;
   const commentsCount = Object.keys(post.comments || {}).length;
+  const viewsCount = Math.max(post.viewsCount || 0, Object.keys(post.viewedBy || {}).length);
   const isLiked = Boolean(post.likes?.[currentUser.id]);
 
   const handleMediaTap = () => {
@@ -102,45 +115,85 @@ export const PostCard: React.FC<PostCardProps> = ({
         <div className="relative">
           <button
             type="button"
-            onClick={() => setMenuOpen((v) => !v)}
+            onClick={() => {
+              setMenuOpen((v) => !v);
+              setConfirmDelete(false);
+            }}
             aria-label="خيارات المنشور"
-            className="min-h-[40px] min-w-[40px] flex items-center justify-center text-zinc-400 hover:text-white rounded-full"
+            className="min-h-[40px] min-w-[40px] flex items-center justify-center text-zinc-400 hover:text-white rounded-full transition-colors"
           >
             <MoreDotsIcon className="w-5 h-5" />
           </button>
 
           {menuOpen && (
-            <div className="absolute left-0 top-10 z-30 w-48 bg-zinc-900 border border-zinc-800 rounded-xl shadow-2xl overflow-hidden py-1">
-              <button
-                type="button"
+            <>
+              <div
+                className="fixed inset-0 z-20"
                 onClick={() => {
                   setMenuOpen(false);
-                  onReportPost(post);
+                  setConfirmDelete(false);
                 }}
-                className="w-full px-4 py-2.5 text-right text-xs font-medium text-amber-400 hover:bg-zinc-800/80 transition-colors"
-              >
-                الإبلاغ عن المنشور
-              </button>
-              {author && author.id !== currentUser.id && !author.isOfficial && (
+              />
+              <div className="absolute left-0 top-10 z-30 w-52 bg-zinc-900/95 backdrop-blur-xl border border-zinc-800 rounded-xl shadow-2xl overflow-hidden py-1">
+                {canDelete && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!confirmDelete) {
+                        setConfirmDelete(true);
+                        return;
+                      }
+                      setMenuOpen(false);
+                      setConfirmDelete(false);
+                      onDeletePost?.(post);
+                    }}
+                    className={`w-full px-4 py-2.5 text-right text-xs font-semibold transition-colors ${
+                      confirmDelete
+                        ? 'bg-rose-600 text-white'
+                        : 'text-rose-400 hover:bg-rose-500/10'
+                    }`}
+                  >
+                    {confirmDelete ? 'اضغط مجدداً لتأكيد الحذف' : 'حذف المنشور'}
+                  </button>
+                )}
+                {post.userId !== currentUser.id && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      setConfirmDelete(false);
+                      onReportPost(post);
+                    }}
+                    className="w-full px-4 py-2.5 text-right text-xs font-medium text-amber-400 hover:bg-zinc-800/80 transition-colors"
+                  >
+                    الإبلاغ عن المنشور
+                  </button>
+                )}
+                {author && author.id !== currentUser.id && !author.isOfficial && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      setConfirmDelete(false);
+                      onBlockUser(author.id);
+                    }}
+                    className="w-full px-4 py-2.5 text-right text-xs font-medium text-rose-400 hover:bg-zinc-800/80 transition-colors"
+                  >
+                    حظر المستخدم
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {
                     setMenuOpen(false);
-                    onBlockUser(author.id);
+                    setConfirmDelete(false);
                   }}
-                  className="w-full px-4 py-2.5 text-right text-xs font-medium text-rose-400 hover:bg-zinc-800/80 transition-colors"
+                  className="w-full px-4 py-2.5 text-right text-xs text-zinc-400 hover:bg-zinc-800/80 transition-colors"
                 >
-                  حظر المستخدم
+                  إلغاء
                 </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setMenuOpen(false)}
-                className="w-full px-4 py-2.5 text-right text-xs text-zinc-400 hover:bg-zinc-800/80 transition-colors"
-              >
-                إلغاء
-              </button>
-            </div>
+              </div>
+            </>
           )}
         </div>
       </div>
@@ -151,15 +204,23 @@ export const PostCard: React.FC<PostCardProps> = ({
         className="relative w-full bg-zinc-950 overflow-hidden cursor-pointer select-none sm:rounded-xl sm:border sm:border-zinc-900"
       >
         {post.mediaType === 'video' ? (
-          <video
-            src={post.mediaUrl}
-            controls
-            playsInline
-            className="w-full max-h-[560px] object-cover bg-black"
-          />
+          <>
+            <video
+              src={sanitizeMediaUrl(post.mediaUrl)}
+              controls
+              playsInline
+              onPlay={() => onRecordView?.(post)}
+              className="w-full max-h-[560px] object-cover bg-black"
+            />
+            <div className="absolute top-3 right-3 z-10 px-2.5 py-1 rounded-lg bg-black/65 backdrop-blur-md border border-white/15 flex items-center gap-1.5 text-[11px] font-semibold text-white pointer-events-none">
+              <EyeIcon className="w-3.5 h-3.5 text-sky-400" />
+              <span className="font-mono-num">{formatCompactNumber(viewsCount)}</span>
+              <span>مشاهدة</span>
+            </div>
+          </>
         ) : (
           <img
-            src={post.mediaUrl}
+            src={sanitizeMediaUrl(post.mediaUrl)}
             alt={post.caption || 'منشور فلوستا'}
             referrerPolicy="no-referrer"
             className="w-full max-h-[560px] object-cover"
@@ -212,11 +273,18 @@ export const PostCard: React.FC<PostCardProps> = ({
         </button>
       </div>
 
-      {/* Likes & Caption */}
+      {/* Likes & Views & Caption */}
       <div className="px-3.5 space-y-1.5">
-        <p className="text-xs font-bold text-white font-mono-num">
-          {likesCount.toLocaleString('en-US')} إعجاب
-        </p>
+        <div className="flex items-center gap-3 text-xs font-bold text-white">
+          <span className="font-mono-num">{likesCount.toLocaleString('en-US')} إعجاب</span>
+          {(post.mediaType === 'video' || post.type === 'reel') && (
+            <span className="inline-flex items-center gap-1 text-zinc-400 font-medium">
+              <EyeIcon className="w-3.5 h-3.5 text-zinc-400" />
+              <span className="font-mono-num">{viewsCount.toLocaleString('en-US')}</span>
+              <span>مشاهدة</span>
+            </span>
+          )}
+        </div>
 
         {post.caption && (
           <p className="text-sm text-zinc-200 leading-relaxed">

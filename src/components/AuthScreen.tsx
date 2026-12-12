@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
+import { setAuthSessionToken } from '../lib/authSession';
 import {
   ASSET_IMAGES,
   db,
@@ -7,7 +8,6 @@ import {
   normalizeUsername,
   OFFICIAL_IDS,
   ref,
-  set,
   update,
 } from '../lib/firebase';
 import { FlostaUser, SavedSession } from '../types';
@@ -15,9 +15,9 @@ import { Avatar, UserNameBadge } from './Avatar';
 import { CloseIcon, FlostaBrandMark } from './Icons';
 
 interface AuthScreenProps {
-  onSuccess: (user: FlostaUser) => void;
+  onSuccess: (user: FlostaUser, sessionToken?: string) => void;
   savedAccounts: SavedSession[];
-  onSwitchAccount: (userId: string) => Promise<void>;
+  initialIdentifier?: string;
   isModal?: boolean;
   onClose?: () => void;
 }
@@ -39,12 +39,12 @@ export function normalizePhone(raw: string): string {
 export const AuthScreen: React.FC<AuthScreenProps> = ({
   onSuccess,
   savedAccounts,
-  onSwitchAccount,
+  initialIdentifier = '',
   isModal = false,
   onClose,
 }) => {
   const [mode, setMode] = useState<'login' | 'signup' | 'recover'>('login');
-  const [loginIdentifier, setLoginIdentifier] = useState('');
+  const [loginIdentifier, setLoginIdentifier] = useState(initialIdentifier);
   const [fullName, setFullName] = useState('');
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
@@ -56,11 +56,24 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [loading, setLoading] = useState(false);
   const [usernameAvailable, setUsernameAvailable] = useState<boolean | null>(null);
 
+  // First-run official setup state (when OFFICIAL_ACCOUNTS_PASSWORD env is not set)
+  const [pendingOfficialUser, setPendingOfficialUser] = useState<FlostaUser | null>(null);
+  const [officialClaimPassword, setOfficialClaimPassword] = useState('');
+  const [officialClaimConfirm, setOfficialClaimConfirm] = useState('');
+
   // Recovery flow state
   const [recoveryInput, setRecoveryInput] = useState('');
   const [recoveredUser, setRecoveredUser] = useState<FlostaUser | null>(null);
   const [recoveryFullNameCheck, setRecoveryFullNameCheck] = useState('');
   const [newRecoveryPassword, setNewRecoveryPassword] = useState('');
+
+  useEffect(() => {
+    if (initialIdentifier) {
+      setLoginIdentifier(initialIdentifier);
+      setMode('login');
+      setError('');
+    }
+  }, [initialIdentifier]);
 
   const isUsernameTakenOrSimilar = async (clean: string): Promise<boolean> => {
     if (isOfficialReservedHandle(clean)) return true;
@@ -110,6 +123,47 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     return null;
   };
 
+  // Recovery strictly accepts private registered email or phone — never public @username
+  const resolveUserIdByPrivateContact = async (raw: string): Promise<string | null> => {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+
+    if (trimmed.includes('@') && trimmed.includes('.')) {
+      const snap = await get(ref(db, `recoveryContacts/${encodeContactKey(trimmed)}`));
+      if (snap.exists()) return snap.val() as string;
+    }
+
+    const digitsOnly = normalizePhone(trimmed);
+    if (/^\+?\d{7,15}$/.test(digitsOnly)) {
+      const snap = await get(ref(db, `recoveryContacts/${encodeContactKey(digitsOnly)}`));
+      if (snap.exists()) return snap.val() as string;
+    }
+
+    return null;
+  };
+
+  const issueSessionForUser = async (userObj: FlostaUser, rawPassword: string): Promise<string | undefined> => {
+    const verifyRes = await fetch('/api/auth/verify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        password: rawPassword,
+        storedHash: userObj.passwordHash,
+        userId: userObj.id,
+        isOfficial: Boolean(userObj.isOfficial),
+      }),
+    });
+    const verifyJson = (await verifyRes.json()) as {
+      valid?: boolean;
+      sessionToken?: string;
+    };
+    if (verifyJson.valid && verifyJson.sessionToken) {
+      setAuthSessionToken(verifyJson.sessionToken);
+      return verifyJson.sessionToken;
+    }
+    return undefined;
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
@@ -135,6 +189,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           return;
         }
         const userData = userSnap.val() as FlostaUser;
+        if (userData.isBanned) {
+          setError('تم حظر هذا الحساب لمخالفة قواعد وشروط فلوستا.');
+          setLoading(false);
+          return;
+        }
         const verifyRes = await fetch('/api/auth/verify', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -145,7 +204,16 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             isOfficial: userData.isOfficial,
           }),
         });
-        const verifyJson = await verifyRes.json();
+        const verifyJson = (await verifyRes.json()) as {
+          valid?: boolean;
+          needsInitialSetup?: boolean;
+          sessionToken?: string;
+        };
+        if (verifyJson.needsInitialSetup && userData.isOfficial) {
+          setPendingOfficialUser(userData);
+          setLoading(false);
+          return;
+        }
         if (!verifyJson.valid) {
           setError(
             userData.isOfficial
@@ -155,7 +223,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           setLoading(false);
           return;
         }
-        onSuccess(userData);
+        if (verifyJson.sessionToken) {
+          setAuthSessionToken(verifyJson.sessionToken);
+        }
+        onSuccess(userData, verifyJson.sessionToken);
       } catch (err) {
         console.error(err);
         setError('حدث خطأ في الاتصال بقاعدة البيانات السحابية.');
@@ -300,13 +371,51 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         }
 
         await update(ref(db), updates);
-        onSuccess(newUser);
+        const token = await issueSessionForUser(newUser, password);
+        onSuccess(newUser, token);
       } catch (err) {
         console.error(err);
         setError('حدث خطأ في الاتصال بقاعدة البيانات السحابية.');
       } finally {
         setLoading(false);
       }
+    }
+  };
+
+  const handleClaimOfficialPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pendingOfficialUser) return;
+    setError('');
+    if (officialClaimPassword.length < 8) {
+      setError('يرجى إدخال كلمة مرور رسمية من 8 أحرف على الأقل.');
+      return;
+    }
+    if (officialClaimPassword !== officialClaimConfirm) {
+      setError('كلمتا المرور غير متطابقتين.');
+      return;
+    }
+    setLoading(true);
+    try {
+      const claimRes = await fetch('/api/auth/official-claim', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: officialClaimPassword }),
+      });
+      const claimJson = (await claimRes.json()) as { ok?: boolean; error?: string };
+      if (!claimRes.ok || !claimJson.ok) {
+        setError(claimJson.error || 'تعذر تفعيل كلمة مرور الحسابات الرسمية.');
+        setLoading(false);
+        return;
+      }
+      const token = await issueSessionForUser(pendingOfficialUser, officialClaimPassword);
+      setPendingOfficialUser(null);
+      setOfficialClaimPassword('');
+      setOfficialClaimConfirm('');
+      onSuccess(pendingOfficialUser, token);
+    } catch {
+      setError('حدث خطأ أثناء إعداد الحسابات الرسمية.');
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -321,9 +430,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     }
     setLoading(true);
     try {
-      const uid = await resolveUserIdByIdentifier(raw);
+      const uid = await resolveUserIdByPrivateContact(raw);
       if (!uid) {
-        setError('لم يتم العثور على حساب مرتبط بهذا البريد أو الرقم.');
+        setError('لم يتم العثور على حساب مرتبط بهذا البريد أو الرقم. الاسترجاع متاح عبر Gmail أو رقم الجوال المسجل فقط.');
         setLoading(false);
         return;
       }
@@ -339,8 +448,19 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         setLoading(false);
         return;
       }
+
+      const rawLower = raw.toLowerCase();
+      const normalizedRawPhone = normalizePhone(raw);
+      const emailMatches = Boolean(u.email && u.email.trim().toLowerCase() === rawLower);
+      const phoneMatches = Boolean(u.phone && normalizePhone(u.phone) === normalizedRawPhone);
+      if (!emailMatches && !phoneMatches) {
+        setError('وسيلة التواصل المدخلة لا تطابق سجلات الحساب.');
+        setLoading(false);
+        return;
+      }
+
       setRecoveredUser(u);
-      setSuccessMsg(`تم العثور على حسابك (@${u.username}). أكد اسمك الكامل لتعيين كلمة مرور جديدة.`);
+      setSuccessMsg('تم التحقق من وسيلة التواصل المسجلة. أكد اسمك الكامل لتعيين كلمة مرور جديدة.');
     } catch {
       setError('حدث خطأ أثناء البحث عن الحساب.');
     } finally {
@@ -374,16 +494,21 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       const hashRes = await fetch('/api/auth/hash', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: newRecoveryPassword }),
+        body: JSON.stringify({
+          password: newRecoveryPassword,
+          username: recoveredUser.username,
+        }),
       });
-      const { passwordHash } = await hashRes.json();
+      const { passwordHash, error: hashErr } = await hashRes.json();
       if (!hashRes.ok || !passwordHash) {
-        setError('تعذر تحديث كلمة المرور.');
+        setError(hashErr || 'تعذر تحديث كلمة المرور.');
         setLoading(false);
         return;
       }
       await update(ref(db, `users/${recoveredUser.id}`), { passwordHash });
-      onSuccess({ ...recoveredUser, passwordHash });
+      const updatedUser = { ...recoveredUser, passwordHash };
+      const token = await issueSessionForUser(updatedUser, newRecoveryPassword);
+      onSuccess(updatedUser, token);
     } catch {
       setError('تعذر حفظ كلمة المرور الجديدة.');
     } finally {
@@ -456,7 +581,69 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           </button>
         </div>
 
-        {mode === 'recover' ? (
+        {pendingOfficialUser ? (
+          <form onSubmit={handleClaimOfficialPassword} className="space-y-3.5">
+            <div className="p-3.5 rounded-xl bg-sky-500/10 border border-sky-500/30 text-right space-y-1">
+              <p className="text-xs font-bold text-sky-300">إعداد الحماية الأولية للحسابات الرسمية</p>
+              <p className="text-[11px] text-zinc-300 leading-relaxed">
+                لم يتم تعيين كلمة مرور الحماية للحسابات الرسمية بعد. اختر كلمة مرور قوية (8 أحرف على الأقل) لتفعيل الحساب الرسمي المحمي.
+              </p>
+            </div>
+
+            <div>
+              <label className="block text-xs text-zinc-400 mb-1.5">كلمة المرور الرسمية الجديدة</label>
+              <input
+                type="password"
+                autoComplete="new-password"
+                dir="ltr"
+                value={officialClaimPassword}
+                onChange={(e) => setOfficialClaimPassword(e.target.value)}
+                placeholder="8 أحرف على الأقل"
+                required
+                className="w-full h-11 px-3.5 rounded-xl bg-zinc-900 border border-zinc-800 text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-sky-500 text-left"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs text-zinc-400 mb-1.5">تأكيد كلمة المرور الرسمية</label>
+              <input
+                type="password"
+                autoComplete="new-password"
+                dir="ltr"
+                value={officialClaimConfirm}
+                onChange={(e) => setOfficialClaimConfirm(e.target.value)}
+                placeholder="أعد كتابة كلمة المرور"
+                required
+                className="w-full h-11 px-3.5 rounded-xl bg-zinc-900 border border-zinc-800 text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-sky-500 text-left"
+              />
+            </div>
+
+            {error && (
+              <p className="text-xs text-rose-400 bg-rose-500/10 border border-rose-500/20 rounded-xl px-3 py-2.5">
+                {error}
+              </p>
+            )}
+
+            <button
+              type="submit"
+              disabled={loading}
+              className="w-full h-11 rounded-xl bg-[#0095F6] hover:bg-[#1877F2] disabled:opacity-60 text-white text-sm font-semibold transition-colors"
+            >
+              {loading ? 'جاري التفعيل...' : 'حفظ كلمة المرور والدخول'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setPendingOfficialUser(null);
+                setError('');
+              }}
+              className="w-full text-center text-xs text-zinc-400 hover:text-white pt-1"
+            >
+              إلغاء والعودة
+            </button>
+          </form>
+        ) : mode === 'recover' ? (
           <div className="space-y-4">
             {!recoveredUser ? (
               <form onSubmit={handleFindRecoveryAccount} className="space-y-3.5">
@@ -491,11 +678,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               </form>
             ) : (
               <form onSubmit={handleResetPassword} className="space-y-3.5">
-                <div className="p-3 rounded-xl bg-zinc-900 border border-zinc-800 flex items-center gap-3">
-                  <Avatar src={recoveredUser.avatar} name={recoveredUser.fullName} size="sm" />
+                <div className="p-3 rounded-xl bg-zinc-900 border border-zinc-800 flex items-center justify-between gap-3">
                   <div className="min-w-0 text-right">
-                    <p className="text-xs font-bold text-white truncate">تم العثور على الحساب</p>
-                    <p className="text-xs text-sky-400 truncate" dir="ltr">@{recoveredUser.username}</p>
+                    <p className="text-xs font-bold text-white truncate">تم التحقق من وسيلة التواصل</p>
+                    <p className="text-[11px] text-zinc-400 truncate">أكمل تأكيد هويتك لإعادة تعيين كلمة المرور</p>
                   </div>
                 </div>
 
@@ -710,15 +896,21 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           </form>
         )}
 
-        {savedAccounts.length > 0 && (
+        {savedAccounts.length > 0 && !pendingOfficialUser && (
           <div className="mt-6 pt-5 border-t border-zinc-800/80">
-            <p className="text-xs text-zinc-400 mb-3">الحسابات المحفوظة على هذا الجهاز</p>
+            <p className="text-xs text-zinc-400 mb-3">الحسابات المسجلة على هذا الجهاز (يتطلب إدخال كلمة المرور)</p>
             <div className="space-y-2">
               {savedAccounts.map((acc) => (
                 <button
                   key={acc.id}
                   type="button"
-                  onClick={() => onSwitchAccount(acc.id)}
+                  onClick={() => {
+                    setMode('login');
+                    setLoginIdentifier(`@${acc.username}`);
+                    setPassword('');
+                    setError('');
+                    setSuccessMsg('أدخل كلمة المرور للمتابعة بهذا الحساب.');
+                  }}
                   className="w-full flex items-center justify-between p-2.5 rounded-xl bg-zinc-900/70 hover:bg-zinc-900 border border-zinc-800/80 transition-colors"
                 >
                   <div className="flex items-center gap-3 min-w-0">
@@ -728,7 +920,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                       <p className="text-[11px] text-zinc-400 truncate" dir="ltr">@{acc.username}</p>
                     </div>
                   </div>
-                  <span className="text-xs font-semibold text-[#0095F6] shrink-0">دخول</span>
+                  <span className="text-xs font-semibold text-[#0095F6] shrink-0">تعبئة الدخول</span>
                 </button>
               ))}
             </div>

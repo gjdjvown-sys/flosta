@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { db, getChatId, push, ref, remove, set, update } from '../lib/firebase';
 import { getStoryFontClass, getStoryTextVisuals } from '../lib/storyStyles';
+import { sanitizeMediaUrl } from '../lib/urlSafety';
 import { sendPushNotification } from '../services/notifications';
 import { FlostaUser, StoryItem, StoryQuestionAnswer } from '../types';
 import { Avatar, UserNameBadge } from './Avatar';
@@ -537,7 +538,7 @@ export const StoryViewer: React.FC<StoryViewerProps> = ({
           {currentStory.mediaType === 'text' ? null : currentStory.mediaType === 'video' ? (
             <video
               ref={videoRef}
-              src={currentStory.mediaUrl}
+              src={sanitizeMediaUrl(currentStory.mediaUrl)}
               autoPlay
               muted={muted}
               playsInline
@@ -549,13 +550,13 @@ export const StoryViewer: React.FC<StoryViewerProps> = ({
           ) : (
             <>
               <img
-                src={currentStory.mediaUrl}
+                src={sanitizeMediaUrl(currentStory.mediaUrl)}
                 alt=""
                 aria-hidden="true"
                 className="absolute inset-0 w-full h-full object-cover blur-2xl scale-110 opacity-45"
               />
               <img
-                src={currentStory.mediaUrl}
+                src={sanitizeMediaUrl(currentStory.mediaUrl)}
                 alt={currentStory.caption || 'قصة'}
                 referrerPolicy="no-referrer"
                 style={currentStory.filterCss ? { filter: currentStory.filterCss } : undefined}
@@ -566,9 +567,9 @@ export const StoryViewer: React.FC<StoryViewerProps> = ({
 
           <div className="absolute inset-x-0 top-0 h-28 bg-gradient-to-b from-black/70 to-transparent pointer-events-none" />
 
-          {currentStory.drawingUrl && (
+          {sanitizeMediaUrl(currentStory.drawingUrl) && (
             <img
-              src={currentStory.drawingUrl}
+              src={sanitizeMediaUrl(currentStory.drawingUrl)}
               alt=""
               className="absolute inset-0 w-full h-full object-cover pointer-events-none"
             />

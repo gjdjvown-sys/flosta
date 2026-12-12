@@ -1,3 +1,4 @@
+import { getAuthHeaders } from '../lib/authSession';
 import { db, get, push, ref, set } from '../lib/firebase';
 import { FlostaUser, NotificationType, PushNotificationItem } from '../types';
 
@@ -9,6 +10,9 @@ interface SendNotificationInput {
   body: string;
   targetId?: string;
   storyId?: string;
+  officialDecision?: 'accepted' | 'rejected';
+  offendingUsername?: string;
+  officialMessage?: string;
 }
 
 export async function sendPushNotification(input: SendNotificationInput): Promise<void> {
@@ -28,6 +32,9 @@ export async function sendPushNotification(input: SendNotificationInput): Promis
       body: input.body,
       targetId: input.targetId || '',
       ...(input.storyId ? { storyId: input.storyId } : {}),
+      ...(input.officialDecision ? { officialDecision: input.officialDecision } : {}),
+      ...(input.offendingUsername ? { offendingUsername: input.offendingUsername } : {}),
+      ...(input.officialMessage ? { officialMessage: input.officialMessage } : {}),
       read: false,
       createdAt: Date.now(),
     };
@@ -40,7 +47,7 @@ export async function sendPushNotification(input: SendNotificationInput): Promis
     if (token) {
       fetch('/api/fcm/dispatch', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           token,
           title: input.title,

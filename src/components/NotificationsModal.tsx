@@ -30,6 +30,7 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
     mention: 'إشارة (@)',
     story_reaction: 'تفاعل مع قصتك',
     story_question: 'سؤال في قصتك',
+    report_result: 'قرار إدارة فلوستا',
     system: 'تنبيه فلوستا',
   };
 

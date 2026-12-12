@@ -10,17 +10,35 @@ dotenv.config();
 
 const app = express();
 const PORT = 3000;
+const FIREBASE_DB_URL = (
+  process.env.FIREBASE_DATABASE_URL || 'https://laqta-1e281-default-rtdb.firebaseio.com'
+).replace(/\/+$/, '');
 
-app.use(express.json({ limit: '15mb' }));
+app.disable('x-powered-by');
+app.use(express.json({ limit: '2mb' }));
 
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
-    },
-  },
+// Global security headers (omit X-Frame-Options so AI Studio iframe works cleanly)
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  if (req.path.startsWith('/api/')) {
+    res.setHeader('Cache-Control', 'no-store');
+  }
+  next();
 });
+
+function getAiClient(): GoogleGenAI | null {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) return null;
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
 
 const OFFICIAL_USER_IDS = new Set([
   'official_flosta',
@@ -28,8 +46,23 @@ const OFFICIAL_USER_IDS = new Set([
   'official_flosta_ai',
 ]);
 const OFFICIAL_HANDLES = new Set(['flosta', 'flosta_agent', 'flosta_ai']);
-const OFFICIAL_ACCOUNTS_PASSWORD =
-  process.env.OFFICIAL_ACCOUNTS_PASSWORD || 'asmrasmr1212';
+const OFFICIAL_CANONICAL_HANDLES = new Set(['flosta', 'flostaagent', 'flostaai']);
+const HASH_FORMAT_RE = /^[0-9a-f]{32}:[0-9a-f]{128}$/i;
+const SAFE_USER_ID_RE = /^[a-zA-Z0-9_-]{3,80}$/;
+
+const SESSION_SECRET =
+  process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16
+    ? process.env.SESSION_SECRET
+    : crypto.randomBytes(32).toString('hex');
+
+let cachedClaimedOfficialHash: string | null = null;
+
+function isOfficialReservedCanonical(raw: string): boolean {
+  const clean = raw.trim().replace(/^@+/, '').toLowerCase().replace(/[^a-z0-9._]/g, '');
+  if (!clean) return false;
+  if (OFFICIAL_HANDLES.has(clean)) return true;
+  return OFFICIAL_CANONICAL_HANDLES.has(clean.replace(/[._]/g, ''));
+}
 
 function safeStringEqual(a: string, b: string): boolean {
   const hashA = crypto.createHash('sha256').update(a).digest();
@@ -44,57 +77,309 @@ function hashPassword(password: string, salt?: string): string {
 }
 
 function verifyPassword(password: string, storedHash: string): boolean {
-  const parts = storedHash.split(':');
-  if (parts.length !== 2) return false;
-  const [salt, keyHex] = parts;
-  const derived = crypto.scryptSync(password, salt, 64);
-  const keyBuf = Buffer.from(keyHex, 'hex');
-  if (derived.length !== keyBuf.length) return false;
-  return crypto.timingSafeEqual(derived, keyBuf);
+  if (
+    typeof password !== 'string' ||
+    password.length === 0 ||
+    password.length > 128 ||
+    typeof storedHash !== 'string' ||
+    !HASH_FORMAT_RE.test(storedHash)
+  ) {
+    return false;
+  }
+  try {
+    const [salt, keyHex] = storedHash.split(':');
+    const derived = crypto.scryptSync(password, salt, 64);
+    const keyBuf = Buffer.from(keyHex, 'hex');
+    if (derived.length !== keyBuf.length) return false;
+    return crypto.timingSafeEqual(derived, keyBuf);
+  } catch {
+    return false;
+  }
 }
 
-app.get('/api/auth/official-hash', (_req, res) => {
-  res.json({ passwordHash: hashPassword(OFFICIAL_ACCOUNTS_PASSWORD) });
+interface SessionPayload {
+  uid: string;
+  isOfficial: boolean;
+  iat: number;
+  exp: number;
+}
+
+function signSessionToken(uid: string, isOfficial: boolean): string {
+  const now = Date.now();
+  const payload: SessionPayload = {
+    uid,
+    isOfficial,
+    iat: now,
+    exp: now + 24 * 60 * 60 * 1000,
+  };
+  const encoded = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(encoded).digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+function verifySessionToken(token: string): SessionPayload | null {
+  if (typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [encoded, sig] = parts;
+  if (!encoded || !sig) return null;
+  const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(encoded).digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expectedBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+    return null;
+  }
+  try {
+    const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as SessionPayload;
+    if (!payload?.uid || typeof payload.exp !== 'number' || payload.exp < Date.now()) {
+      return null;
+    }
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+function createRateLimiter(maxRequests: number, windowMs: number) {
+  const hits = new Map<string, { count: number; resetAt: number }>();
+  return (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    const now = Date.now();
+    if (hits.size > 5000) {
+      for (const [key, entry] of hits.entries()) {
+        if (entry.resetAt <= now) hits.delete(key);
+      }
+    }
+    const key = req.ip || req.socket.remoteAddress || 'unknown';
+    const current = hits.get(key);
+    if (!current || current.resetAt <= now) {
+      hits.set(key, { count: 1, resetAt: now + windowMs });
+      next();
+      return;
+    }
+    if (current.count >= maxRequests) {
+      res.status(429).json({ error: 'طلبات كثيرة متتالية، يرجى الانتظار قليلاً ثم المحاولة.' });
+      return;
+    }
+    current.count += 1;
+    next();
+  };
+}
+
+const authLimiter = createRateLimiter(30, 60_000);
+const aiLimiter = createRateLimiter(20, 60_000);
+const fcmLimiter = createRateLimiter(40, 60_000);
+
+type AuthenticatedRequest = express.Request & { authSession?: SessionPayload };
+
+function requireAuth(req: AuthenticatedRequest, res: express.Response, next: express.NextFunction) {
+  const authHeader = req.headers.authorization || '';
+  const match = /^Bearer\s+(.+)$/i.exec(authHeader);
+  if (!match) {
+    res.status(401).json({ error: 'يلزم تسجيل الدخول للوصول إلى هذه الخدمة.' });
+    return;
+  }
+  const session = verifySessionToken(match[1].trim());
+  if (!session) {
+    res.status(401).json({ error: 'انتهت الجلسة أو رمز التحقق غير صالح.' });
+    return;
+  }
+  req.authSession = session;
+  next();
+}
+
+async function fetchRtdbJson<T>(rtdbPath: string): Promise<T | null> {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3500);
+    const res = await fetch(`${FIREBASE_DB_URL}/${rtdbPath}.json`, {
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    if (!res.ok) return null;
+    return (await res.json()) as T;
+  } catch {
+    return null;
+  }
+}
+
+async function putRtdbJson(rtdbPath: string, data: unknown): Promise<boolean> {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3500);
+    const res = await fetch(`${FIREBASE_DB_URL}/${rtdbPath}.json`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data),
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function getOfficialAuthConfig(): Promise<{
+  source: 'env' | 'claimed' | 'unclaimed';
+  envPassword?: string;
+  claimedHash?: string;
+}> {
+  const envPassword = (process.env.OFFICIAL_ACCOUNTS_PASSWORD || '').trim();
+  if (envPassword.length > 0) {
+    return { source: 'env', envPassword };
+  }
+
+  if (cachedClaimedOfficialHash && HASH_FORMAT_RE.test(cachedClaimedOfficialHash)) {
+    return { source: 'claimed', claimedHash: cachedClaimedOfficialHash };
+  }
+
+  const remoteHash = await fetchRtdbJson<string>('systemConfig/officialAuthHash');
+  if (typeof remoteHash === 'string' && HASH_FORMAT_RE.test(remoteHash)) {
+    cachedClaimedOfficialHash = remoteHash;
+    return { source: 'claimed', claimedHash: remoteHash };
+  }
+
+  return { source: 'unclaimed' };
+}
+
+app.get('/api/auth/official-status', authLimiter, async (_req, res) => {
+  const cfg = await getOfficialAuthConfig();
+  res.json({
+    configured: cfg.source !== 'unclaimed',
+    source: cfg.source,
+  });
 });
 
-app.post('/api/auth/hash', (req, res) => {
+app.get('/api/auth/official-hash', authLimiter, async (_req, res) => {
+  const cfg = await getOfficialAuthConfig();
+  if (cfg.source === 'env' && cfg.envPassword) {
+    res.json({ configured: true, passwordHash: hashPassword(cfg.envPassword) });
+    return;
+  }
+  if (cfg.source === 'claimed' && cfg.claimedHash) {
+    res.json({ configured: true, passwordHash: cfg.claimedHash });
+    return;
+  }
+  res.json({ configured: false, passwordHash: null });
+});
+
+app.post('/api/auth/official-claim', authLimiter, async (req, res) => {
+  const cfg = await getOfficialAuthConfig();
+  if (cfg.source !== 'unclaimed') {
+    res.status(409).json({ error: 'تم إعداد رمز الدخول الرسمي مسبقاً.' });
+    return;
+  }
+
+  const { password } = req.body ?? {};
+  if (typeof password !== 'string' || password.length < 8 || password.length > 128) {
+    res.status(400).json({ error: 'يرجى اختيار كلمة مرور قوية من 8 أحرف على الأقل.' });
+    return;
+  }
+
+  const newHash = hashPassword(password);
+  const saved = await putRtdbJson('systemConfig/officialAuthHash', newHash);
+  if (!saved) {
+    res.status(503).json({ error: 'تعذر حفظ إعدادات الحماية الرسمية، حاول مجدداً.' });
+    return;
+  }
+  cachedClaimedOfficialHash = newHash;
+
+  await Promise.all(
+    Array.from(OFFICIAL_USER_IDS).map((oid) =>
+      putRtdbJson(`users/${oid}/passwordHash`, newHash)
+    )
+  );
+
+  res.json({ ok: true });
+});
+
+app.post('/api/auth/hash', authLimiter, (req, res) => {
   const { password, username } = req.body ?? {};
   const cleanUser =
     typeof username === 'string'
       ? username.trim().replace(/^@+/, '').toLowerCase()
       : '';
-  if (cleanUser && OFFICIAL_HANDLES.has(cleanUser)) {
+  if (cleanUser && isOfficialReservedCanonical(cleanUser)) {
     res.status(403).json({ error: 'لا يمكن إنشاء أو تعديل كلمة مرور الحسابات الرسمية' });
     return;
   }
-  if (typeof password !== 'string' || password.length < 6) {
-    res.status(400).json({ error: 'كلمة المرور يجب أن تكون 6 أحرف على الأقل' });
+  if (typeof password !== 'string' || password.length < 6 || password.length > 128) {
+    res.status(400).json({ error: 'كلمة المرور يجب أن تكون بين 6 و 128 حرفاً' });
     return;
   }
   res.json({ passwordHash: hashPassword(password) });
 });
 
-app.post('/api/auth/verify', (req, res) => {
+app.post('/api/auth/verify', authLimiter, async (req, res) => {
   const { password, storedHash, userId, isOfficial } = req.body ?? {};
-  if (typeof password !== 'string') {
+  if (typeof password !== 'string' || password.length === 0 || password.length > 128) {
     res.status(400).json({ valid: false });
     return;
+  }
+
+  const cleanUserId = typeof userId === 'string' ? userId.trim() : '';
+  let remoteUser: { id?: string; isOfficial?: boolean; passwordHash?: string; isBanned?: boolean } | null = null;
+  if (cleanUserId && SAFE_USER_ID_RE.test(cleanUserId)) {
+    remoteUser = await fetchRtdbJson(`users/${encodeURIComponent(cleanUserId)}`);
   }
 
   const targetIsOfficial =
-    Boolean(isOfficial) || OFFICIAL_USER_IDS.has(String(userId || ''));
+    Boolean(isOfficial) ||
+    OFFICIAL_USER_IDS.has(cleanUserId) ||
+    Boolean(remoteUser?.isOfficial);
 
   if (targetIsOfficial) {
-    const validOfficial = safeStringEqual(password, OFFICIAL_ACCOUNTS_PASSWORD);
-    res.json({ valid: validOfficial });
+    const cfg = await getOfficialAuthConfig();
+    if (cfg.source === 'unclaimed') {
+      res.json({ valid: false, needsInitialSetup: true });
+      return;
+    }
+    const validOfficial =
+      cfg.source === 'env' && cfg.envPassword
+        ? safeStringEqual(password, cfg.envPassword)
+        : Boolean(cfg.claimedHash && verifyPassword(password, cfg.claimedHash));
+
+    if (!validOfficial) {
+      res.json({ valid: false });
+      return;
+    }
+
+    const tokenUid = OFFICIAL_USER_IDS.has(cleanUserId) ? cleanUserId : 'official_flosta';
+    res.json({
+      valid: true,
+      sessionToken: signSessionToken(tokenUid, true),
+    });
     return;
   }
 
-  if (typeof storedHash !== 'string') {
+  if (remoteUser?.isBanned) {
+    res.status(403).json({ valid: false, error: 'الحساب محظور.' });
+    return;
+  }
+
+  const effectiveHash =
+    typeof remoteUser?.passwordHash === 'string' && HASH_FORMAT_RE.test(remoteUser.passwordHash)
+      ? remoteUser.passwordHash
+      : typeof storedHash === 'string'
+      ? storedHash
+      : '';
+
+  if (!HASH_FORMAT_RE.test(effectiveHash)) {
     res.status(400).json({ valid: false });
     return;
   }
-  res.json({ valid: verifyPassword(password, storedHash) });
+
+  const valid = verifyPassword(password, effectiveHash);
+  if (!valid) {
+    res.json({ valid: false });
+    return;
+  }
+
+  const tokenUid = SAFE_USER_ID_RE.test(cleanUserId) ? cleanUserId : 'authenticated_user';
+  res.json({
+    valid: true,
+    sessionToken: signSessionToken(tokenUid, false),
+  });
 });
 
 function buildArtisticSvg(spec: {
@@ -109,10 +394,13 @@ function buildArtisticSvg(spec: {
 }): string {
   const esc = (s: string) =>
     String(s || '')
+      .replace(/[\u0000-\u001F\u007F]/g, '')
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;')
+      .slice(0, 80);
 
   const safeColor = (c: string, fallback: string) =>
     /^#[0-9a-fA-F]{3,8}$/.test(c || '') ? c : fallback;
@@ -191,6 +479,25 @@ function buildArtisticSvg(spec: {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      const err = new Error('AI request timeout') as Error & { status?: number };
+      err.status = 504;
+      reject(err);
+    }, ms);
+    promise
+      .then((res) => {
+        clearTimeout(timer);
+        resolve(res);
+      })
+      .catch((err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+  });
+}
+
 function isTransientError(err: unknown): boolean {
   const e = err as { status?: number; code?: number; message?: string };
   const status = Number(e?.status || e?.code || 0);
@@ -209,16 +516,22 @@ function isTransientError(err: unknown): boolean {
   );
 }
 
-async function generateWithFallback(params: {
-  contents: string;
-  systemInstruction: string;
-  jsonSchema?: Record<string, unknown>;
-}) {
+type ChatTurn = {
+  role: 'user' | 'model';
+  parts: Array<{ text: string }>;
+};
+
+async function generateWithFallback(
+  ai: GoogleGenAI,
+  params: {
+    contents: string | ChatTurn[];
+    systemInstruction: string;
+    jsonSchema?: Record<string, unknown>;
+  }
+) {
   const attempts: { model: string; thinkingLevel: ThinkingLevel; delayMs: number }[] = [
     { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, delayMs: 0 },
-    { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL, delayMs: 450 },
-    { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, delayMs: 900 },
-    { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL, delayMs: 1400 },
+    { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL, delayMs: 150 },
   ];
 
   let lastErr: unknown;
@@ -235,11 +548,14 @@ async function generateWithFallback(params: {
         config.responseMimeType = 'application/json';
         config.responseSchema = params.jsonSchema;
       }
-      return await ai.models.generateContent({
-        model: attempt.model,
-        contents: params.contents,
-        config,
-      });
+      return await withTimeout(
+        ai.models.generateContent({
+          model: attempt.model,
+          contents: params.contents,
+          config,
+        }),
+        14000
+      );
     } catch (err) {
       lastErr = err;
       if (!isTransientError(err)) {
@@ -250,57 +566,51 @@ async function generateWithFallback(params: {
   throw lastErr;
 }
 
-app.post('/api/flosta-ai/chat', async (req, res) => {
+const EXPLICIT_IMAGE_REGEX =
+  /(ارسم\s+لي|صمم\s+لي|اصنع\s+لي|انشئ\s+لي|أنشئ\s+لي|سوي\s+لي|اعمل\s+لي|ارسم\s+صورة|ارسم\s+صوره|صمم\s+صورة|صمم\s+صوره|صمم\s+شعار|ارسم\s+لوحة|ارسم\s+لوحه|draw\s+me|design\s+me|design\s+a\s+logo|generate\s+image|create\s+image)/i;
+
+app.post('/api/flosta-ai/chat', requireAuth, aiLimiter, async (req: AuthenticatedRequest, res) => {
   try {
     const { message, history = [], userName = 'صديقي', forceImage = false } = req.body ?? {};
     if (typeof message !== 'string' || !message.trim()) {
       res.status(400).json({ error: 'الرسالة مطلوبة' });
       return;
     }
+    const cleanMessage = message.trim();
+    if (cleanMessage.length > 2000) {
+      res.status(400).json({ error: 'الرسالة طويلة جداً (الحد الأقصى 2000 حرف).' });
+      return;
+    }
 
-    if (!process.env.GEMINI_API_KEY) {
+    const cleanUserName =
+      (typeof userName === 'string' ? userName : 'صديقي')
+        .replace(/[\r\n"'`<>\\]/g, ' ')
+        .trim()
+        .slice(0, 50) || 'صديقي';
+
+    const ai = getAiClient();
+    if (!ai) {
       res.status(503).json({ error: 'خدمة Flosta AI غير مفعلة حالياً لعدم توفر مفتاح الخدمة.' });
       return;
     }
 
-    const normalizedMsg = message.toLowerCase();
-    const imageIntentKeywords = [
-      'صمم',
-      'صورة',
-      'صوره',
-      'رسم',
-      'ارسم',
-      'لوحة',
-      'لوحه',
-      'تصميم',
-      'خلفية',
-      'خلفيه',
-      'شعار',
-      'أيقونة',
-      'ايقونه',
-      'بوستر',
-      'افتار',
-      'أفتار',
-      'design',
-      'draw',
-      'image',
-      'logo',
-    ];
-    const wantsImage =
-      Boolean(forceImage) || imageIntentKeywords.some((kw) => normalizedMsg.includes(kw));
+    const wantsImage = Boolean(forceImage) || EXPLICIT_IMAGE_REGEX.test(cleanMessage);
 
-    const recentHistory = Array.isArray(history)
+    const historyTurns: ChatTurn[] = Array.isArray(history)
       ? history
-          .slice(-6)
-          .map((h: { role?: string; text?: string }) => `${h.role === 'user' ? userName : 'Flosta AI'}: ${h.text || ''}`)
-          .join('\n')
-      : '';
+          .slice(-8)
+          .filter((h: { text?: string }) => typeof h?.text === 'string' && h.text.trim().length > 0)
+          .map((h: { role?: string; text?: string }) => ({
+            role: h.role === 'user' ? 'user' : 'model',
+            parts: [{ text: String(h.text).trim().slice(0, 800) }],
+          }))
+      : [];
 
     if (wantsImage) {
-      const response = await generateWithFallback({
-        contents: `المستخدم ${userName} يطلب: "${message}"\nسياق سابق:\n${recentHistory}\nصمم له عملاً فنياً إبداعياً وأعطه رداً عربياً مرحاً بدون أي أكواد برمجية.`,
+      const response = await generateWithFallback(ai, {
+        contents: `المستخدم ${cleanUserName} يطلب تصميم صورة فنية: "${cleanMessage}"\nصمم له عملاً فنياً إبداعياً وأعطه رداً عربياً مرحاً وودوداً في جملتين دون أي أكواد برمجية.`,
         systemInstruction:
-          'أنت Flosta AI، مساعد ذكي مرح ومبدع داخل تطبيق فلوستا. رد باللغة العربية بأسلوب لطيف وحيوي، ولا تذكر أي أكواد برمجية أو SVG أو HTML أبداً في نص الرد. اختر لوحة ألوان فخمة متناسقة مع طلب المستخدم.',
+          'أنت Flosta AI (@flosta_ai)، مساعد فني مبدع وودود داخل تطبيق فلوستا. رد باللغة العربية بأسلوب لطيف ومباشر، ولا تذكر أي أكواد برمجية أو SVG أو HTML في نص الرد. اختر لوحة ألوان فخمة متناسقة مع طلب المستخدم.',
         jsonSchema: {
           type: Type.OBJECT,
           properties: {
@@ -355,10 +665,15 @@ app.post('/api/flosta-ai/chat', async (req, res) => {
       return;
     }
 
-    const response = await generateWithFallback({
-      contents: `${recentHistory ? `المحادثة السابقة:\n${recentHistory}\n\n` : ''}رسالة ${userName}: ${message}`,
+    const conversationContents: ChatTurn[] = [
+      ...historyTurns,
+      { role: 'user', parts: [{ text: cleanMessage }] },
+    ];
+
+    const response = await generateWithFallback(ai, {
+      contents: conversationContents,
       systemInstruction:
-        'أنت Flosta AI (@flosta_ai)، المساعد الذكي المرح في تطبيق التواصل الاجتماعي العربي "فلوستا - Flosta". تتحدث بالعربية الفصحى السلسة أو بلهجة عربية محببة ومرحة، تساعد المستخدمين بأفكار المحتوى والريلز والتصوير والدردشة الودية. ممنوع تماماً كتابة أي أكواد برمجية أو رموز تقنية أو HTML في ردودك. اجعل إجاباتك مختصرة وممتعة.',
+        `أنت Flosta AI (@flosta_ai)، المساعد الذكي الودود داخل تطبيق التواصل الاجتماعي "فلوستا - Flosta". تتحدث مع المستخدم "${cleanUserName}" باللغة العربية الطبيعية السلسة وبأسلوب دافئ، ذكي، ومباشر. ساعده في الإجابة عن أسئلته، الدردشة اليومية، أفكار الريلز والمنشورات، وكتابة النصوص الجذابة. اجعل ردودك طبيعية وواضحة ومختصرة (عادة من 2 إلى 4 جمل إلا إذا طلب تفاصيل أكثر). لا تكتب أي أكواد برمجية أو وسوم HTML نهائياً.`,
     });
 
     res.json({
@@ -375,7 +690,7 @@ app.post('/api/flosta-ai/chat', async (req, res) => {
       });
       return;
     }
-    if (status === 503 || status === 429) {
+    if (status === 503 || status === 429 || status === 504) {
       res.status(503).json({
         error: 'خادم الذكاء الاصطناعي يشهد ضغطاً مؤقتاً الآن، أعد إرسال رسالتك بعد ثوانٍ قليلة.',
       });
@@ -385,11 +700,24 @@ app.post('/api/flosta-ai/chat', async (req, res) => {
   }
 });
 
-app.post('/api/fcm/dispatch', async (req, res) => {
+app.post('/api/fcm/dispatch', requireAuth, fcmLimiter, async (req: AuthenticatedRequest, res) => {
   try {
     const { token, title, body, data } = req.body ?? {};
+    const cleanToken = typeof token === 'string' && token.length <= 512 ? token.trim() : '';
+    const cleanTitle = typeof title === 'string' ? title.trim().slice(0, 200) : 'فلوستا';
+    const cleanBody = typeof body === 'string' ? body.trim().slice(0, 500) : '';
+    const safeData: Record<string, string> = {};
+    if (data && typeof data === 'object') {
+      for (const k of ['type', 'targetId', 'senderId'] as const) {
+        const val = (data as Record<string, unknown>)[k];
+        if (typeof val === 'string' && val.length <= 160) {
+          safeData[k] = val;
+        }
+      }
+    }
+
     // When FCM legacy or v1 credentials are attached via environment, forward to FCM endpoint
-    if (token && process.env.FCM_SERVER_KEY) {
+    if (cleanToken && process.env.FCM_SERVER_KEY) {
       const fcmRes = await fetch('https://fcm.googleapis.com/fcm/send', {
         method: 'POST',
         headers: {
@@ -397,9 +725,9 @@ app.post('/api/fcm/dispatch', async (req, res) => {
           Authorization: `key=${process.env.FCM_SERVER_KEY}`,
         },
         body: JSON.stringify({
-          to: token,
-          notification: { title, body },
-          data: data || {},
+          to: cleanToken,
+          notification: { title: cleanTitle, body: cleanBody },
+          data: safeData,
         }),
       });
       const result = await fcmRes.json().catch(() => ({}));

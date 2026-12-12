@@ -100,3 +100,21 @@
 .animate-gift-banner {
   animation: giftBanner 3.4s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
+
+@keyframes viewOnceCountdown {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+.animate-view-once-bar {
+  transform-origin: right center;
+  animation: viewOnceCountdown 10s linear forwards;
+}
+
+.animate-view-once-paused {
+  animation-play-state: paused;
+}

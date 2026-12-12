@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { AdminRoomModal } from './components/AdminRoomModal';
 import { AuthScreen } from './components/AuthScreen';
 import { Avatar, UserNameBadge } from './components/Avatar';
 import { CallModal } from './components/CallModal';
@@ -27,21 +28,27 @@ import { extractMentionedUsers } from './components/RichMentionText';
 import { SearchView } from './components/SearchView';
 import { StoryViewer } from './components/StoryViewer';
 import { WalletModal } from './components/WalletModal';
+import { setAuthSessionToken } from './lib/authSession';
 import {
+  BOOSTED_CREATOR_HANDLE,
+  buildCreatorReelEngagement,
   db,
   get,
   getChatId,
+  isPrimaryAdminUser,
   OFFICIAL_IDS,
   onValue,
   push,
   ref,
   registerMessagingServiceWorker,
+  remove,
   requestPushNotificationsSetup,
   runTransaction,
   seedOfficialAccountsAndContent,
   set,
   update,
 } from './lib/firebase';
+import { sanitizeMediaUrl } from './lib/urlSafety';
 import {
   notifyFollowersOfLive,
   playNotificationChime,
@@ -53,6 +60,7 @@ import {
   CallSession,
   CommentReactionKey,
   FlostaUser,
+  LiveBattleInvite,
   LiveStream,
   NavTab,
   PostComment,
@@ -63,19 +71,15 @@ import {
 } from './types';
 
 const SAVED_ACCOUNTS_KEY = 'flosta_saved_accounts_v1';
-const ACTIVE_UID_KEY = 'flosta_active_uid_v1';
 
 export default function App() {
   const [booting, setBooting] = useState(true);
-  const [activeUid, setActiveUid] = useState<string | null>(() => {
-    try {
-      return localStorage.getItem(ACTIVE_UID_KEY);
-    } catch {
-      return null;
-    }
-  });
+  // Active session UID is held strictly in memory and established only after server-verified auth
+  const [activeUid, setActiveUid] = useState<string | null>(null);
+  const [switchPrefillIdentifier, setSwitchPrefillIdentifier] = useState('');
   const [savedAccounts, setSavedAccounts] = useState<SavedSession[]>(() => {
     try {
+      localStorage.removeItem('flosta_active_uid_v1');
       const raw = localStorage.getItem(SAVED_ACCOUNTS_KEY);
       return raw ? (JSON.parse(raw) as SavedSession[]) : [];
     } catch {
@@ -102,6 +106,12 @@ export default function App() {
   const [chatOpen, setChatOpen] = useState(false);
   const [chatPartnerId, setChatPartnerId] = useState<string | null>(null);
   const [walletOpen, setWalletOpen] = useState(false);
+  const [adminRoomOpen, setAdminRoomOpen] = useState(false);
+  const [reportDecisionModal, setReportDecisionModal] = useState<{
+    title: string;
+    message: string;
+    decision?: 'accepted' | 'rejected';
+  } | null>(null);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [addAccountOpen, setAddAccountOpen] = useState(false);
 
@@ -113,8 +123,10 @@ export default function App() {
     initialStoryId?: string;
   } | null>(null);
   const [activeLive, setActiveLive] = useState<LiveStream | null>(null);
+  const [preacquiredLiveStream, setPreacquiredLiveStream] = useState<MediaStream | null>(null);
   const [activeCall, setActiveCall] = useState<CallSession | null>(null);
   const [incomingCall, setIncomingCall] = useState<CallSession | null>(null);
+  const [incomingBattleInvite, setIncomingBattleInvite] = useState<LiveBattleInvite | null>(null);
   const [sharePostTarget, setSharePostTarget] = useState<{
     postId?: string;
     authorId?: string;
@@ -143,6 +155,8 @@ export default function App() {
 
   const seenNotificationIdsRef = useRef<Set<string>>(new Set());
   const notifBootstrappedRef = useRef<boolean>(false);
+  const viewedVideosSessionRef = useRef<Set<string>>(new Set());
+  const boostedReelsCheckedRef = useRef<Set<string>>(new Set());
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
@@ -194,6 +208,35 @@ export default function App() {
   const currentUser = activeUid
     ? usersMap[activeUid] || (sessionUserFallback?.id === activeUid ? sessionUserFallback : undefined)
     : undefined;
+
+  // Ensure first 30 reels published by @dbjshvs receive engagement, likes & views
+  useEffect(() => {
+    const creatorUser = Object.values(usersMap).find(
+      (u) => u.username?.toLowerCase() === BOOSTED_CREATOR_HANDLE
+    );
+    if (!creatorUser || posts.length === 0) return;
+
+    const creatorReelsAsc = posts
+      .filter((p) => p.userId === creatorUser.id && p.type === 'reel')
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .slice(0, 30);
+
+    creatorReelsAsc.forEach((reel, idx) => {
+      if (reel.autoBoosted || boostedReelsCheckedRef.current.has(reel.id)) return;
+      boostedReelsCheckedRef.current.add(reel.id);
+
+      const engagement = buildCreatorReelEngagement(idx + 1, reel.createdAt || Date.now());
+      const mergedLikes = { ...engagement.likes, ...(reel.likes || {}) };
+      const mergedComments = { ...engagement.comments, ...(reel.comments || {}) };
+      update(ref(db, `posts/${reel.id}`), {
+        likes: mergedLikes,
+        comments: mergedComments,
+        sharesCount: Math.max(reel.sharesCount || 0, engagement.sharesCount),
+        viewsCount: Math.max(reel.viewsCount || 0, engagement.viewsCount),
+        autoBoosted: true,
+      }).catch(() => undefined);
+    });
+  }, [posts, usersMap]);
 
   // Keep savedAccounts list synchronized with currentUser edits
   useEffect(() => {
@@ -280,10 +323,19 @@ export default function App() {
       setCallLogs(sorted);
     });
 
+    const unsubBattleInvites = onValue(ref(db, `battleInvites/${activeUid}`), (snap) => {
+      const val = (snap.val() || {}) as Record<string, LiveBattleInvite>;
+      const pending = Object.values(val)
+        .filter((b) => b.status === 'pending' && Date.now() - b.createdAt < 90_000)
+        .sort((a, b) => b.createdAt - a.createdAt)[0];
+      setIncomingBattleInvite(pending || null);
+    });
+
     return () => {
       unsubNotifs();
       unsubCalls();
       unsubCallLogs();
+      unsubBattleInvites();
     };
   }, [activeUid]);
 
@@ -313,6 +365,7 @@ export default function App() {
     if (!currentUser) return [];
     return posts.filter(
       (p) =>
+        !usersMap[p.userId]?.isBanned &&
         !currentUser.blockedIds?.[p.userId] &&
         !usersMap[p.userId]?.blockedIds?.[currentUser.id]
     );
@@ -338,44 +391,42 @@ export default function App() {
     [notifications]
   );
 
-  const handleAuthSuccess = (user: FlostaUser) => {
+  const unreadMessagesCount = useMemo(
+    () => notifications.filter((n) => !n.read && n.type === 'message').length,
+    [notifications]
+  );
+
+  const handleAuthSuccess = (user: FlostaUser, sessionToken?: string) => {
+    if (sessionToken) {
+      setAuthSessionToken(sessionToken);
+    }
     setSessionUserFallback(user);
     setActiveUid(user.id);
-    try {
-      localStorage.setItem(ACTIVE_UID_KEY, user.id);
-    } catch {
-      // ignore
-    }
     setAddAccountOpen(false);
+    setSwitchPrefillIdentifier('');
     setActiveTab('home');
     setViewedProfileId(null);
   };
 
   const handleSwitchAccount = async (userId: string) => {
-    const snap = await get(ref(db, `users/${userId}`));
-    if (snap.exists()) {
-      const switchedUser = snap.val() as FlostaUser;
-      setSessionUserFallback(switchedUser);
-      setActiveUid(userId);
-      try {
-        localStorage.setItem(ACTIVE_UID_KEY, userId);
-      } catch {
-        // ignore
-      }
-      setActiveTab('home');
-      setViewedProfileId(null);
-      showToast(`تم التبديل إلى حساب ${switchedUser.fullName}`);
+    const targetUser = usersMap[userId];
+    const targetSaved = savedAccounts.find((a) => a.id === userId);
+    const handle = targetUser?.username || targetSaved?.username || '';
+    if (targetUser?.isBanned) {
+      showToast('تم حظر هذا الحساب لمخالفة قواعد وشروط فلوستا.');
+      return;
     }
+    setSwitchPrefillIdentifier(handle ? `@${handle}` : '');
+    setAddAccountOpen(true);
   };
 
   const handleLogout = () => {
+    setAuthSessionToken(null);
     setSessionUserFallback(null);
     setActiveUid(null);
-    try {
-      localStorage.removeItem(ACTIVE_UID_KEY);
-    } catch {
-      // ignore
-    }
+    setAdminRoomOpen(false);
+    setWalletOpen(false);
+    setChatOpen(false);
   };
 
   const handleEnablePush = async () => {
@@ -410,6 +461,20 @@ export default function App() {
         targetId: post.id,
       });
     }
+  };
+
+  const handleRecordVideoView = (post: PostItem) => {
+    if (!currentUser) return;
+    if (post.mediaType !== 'video' && post.type !== 'reel') return;
+    if (viewedVideosSessionRef.current.has(post.id)) return;
+    viewedVideosSessionRef.current.add(post.id);
+
+    runTransaction(ref(db, `posts/${post.id}/viewsCount`), (count) => (count || 0) + 1).catch(
+      () => undefined
+    );
+    update(ref(db, `posts/${post.id}/viewedBy`), {
+      [currentUser.id]: true,
+    }).catch(() => undefined);
   };
 
   const handleAddComment = async (
@@ -570,6 +635,20 @@ export default function App() {
     });
   };
 
+  const handleDeletePost = async (post: PostItem) => {
+    if (!currentUser) return;
+    const isAdmin = isPrimaryAdminUser(currentUser);
+    if (post.userId !== currentUser.id && !isAdmin) return;
+    try {
+      await remove(ref(db, `posts/${post.id}`));
+      if (detailPostId === post.id) setDetailPostId(null);
+      if (commentsPostId === post.id) setCommentsPostId(null);
+      showToast(post.type === 'reel' ? 'تم حذف الريلز بنجاح' : 'تم حذف المنشور بنجاح');
+    } catch {
+      showToast('تعذر الحذف الآن، حاول مرة أخرى');
+    }
+  };
+
   const handleToggleBlockUser = async (targetUserId: string) => {
     if (!currentUser || targetUserId === currentUser.id) return;
     const isBlocked = Boolean(currentUser.blockedIds?.[targetUserId]);
@@ -622,6 +701,7 @@ export default function App() {
     const friendAuthorIds = Array.from(new Set(stories.map((s) => s.userId))).filter(
       (uid) =>
         uid !== currentUser.id &&
+        !usersMap[uid]?.isBanned &&
         !currentUser.blockedIds?.[uid] &&
         !usersMap[uid]?.blockedIds?.[currentUser.id] &&
         (storiesByUser[uid]?.length || 0) > 0
@@ -645,6 +725,26 @@ export default function App() {
   const handleStartLive = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!currentUser) return;
+
+    // Request camera & microphone immediately within the synchronous user gesture
+    let capturedStream: MediaStream | null = null;
+    if (typeof navigator !== 'undefined' && navigator.mediaDevices?.getUserMedia) {
+      const attempts: MediaStreamConstraints[] = [
+        { video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } }, audio: true },
+        { video: true, audio: true },
+        { video: true, audio: false },
+        { video: false, audio: true },
+      ];
+      for (const c of attempts) {
+        try {
+          capturedStream = await navigator.mediaDevices.getUserMedia(c);
+          break;
+        } catch {
+          // Try softer fallback constraints
+        }
+      }
+    }
+
     try {
       const streamRef = push(ref(db, 'liveStreams'));
       const stream: LiveStream = {
@@ -654,16 +754,20 @@ export default function App() {
         active: true,
         viewersCount: 1,
         likesCount: 0,
+        hostCameraOff: !capturedStream || capturedStream.getVideoTracks().length === 0,
+        hostMuted: false,
         startedAt: Date.now(),
       };
       await set(streamRef, stream);
       setStartLiveModalOpen(false);
       setLiveTitle('');
+      setPreacquiredLiveStream(capturedStream);
       setActiveLive(stream);
 
       // Notify all followers via push notification
       notifyFollowersOfLive(currentUser, stream.id, stream.title).catch(() => undefined);
     } catch {
+      capturedStream?.getTracks().forEach((t) => t.stop());
       showToast('تعذر بدء البث المباشر الآن، حاول مرة أخرى.');
     }
   };
@@ -774,7 +878,13 @@ export default function App() {
     setNotificationsOpen(false);
     setPushBanner(null);
 
-    if (notif.type === 'message' || notif.type === 'call') {
+    if (notif.type === 'report_result' || notif.officialMessage) {
+      setReportDecisionModal({
+        title: notif.title,
+        message: notif.officialMessage || notif.body,
+        decision: notif.officialDecision,
+      });
+    } else if (notif.type === 'message' || notif.type === 'call') {
       setChatPartnerId(notif.senderId);
       setChatOpen(true);
     } else if (notif.type === 'live' && notif.targetId) {
@@ -817,8 +927,35 @@ export default function App() {
       <AuthScreen
         onSuccess={handleAuthSuccess}
         savedAccounts={savedAccounts}
-        onSwitchAccount={handleSwitchAccount}
       />
+    );
+  }
+
+  if (currentUser.isBanned) {
+    return (
+      <div className="min-h-screen bg-black flex flex-col items-center justify-center p-6 text-center">
+        <div className="w-full max-w-sm bg-zinc-950 border border-rose-500/30 rounded-3xl p-6 space-y-4">
+          <div className="w-14 h-14 mx-auto rounded-full bg-rose-500/15 border border-rose-500/30 flex items-center justify-center text-rose-400 text-2xl font-bold">
+            !
+          </div>
+          <h1 className="text-lg font-display font-bold text-white">تم حظر هذا الحساب</h1>
+          <p className="text-xs text-zinc-300 leading-relaxed">
+            تم إزالة وحظر حسابك (@{currentUser.username}) لمخالفة قواعد وشروط مجتمع فلوستا.
+          </p>
+          {currentUser.bannedReason && (
+            <p className="text-[11px] text-rose-300 bg-rose-500/10 border border-rose-500/20 rounded-xl p-2.5">
+              السبب: {currentUser.bannedReason}
+            </p>
+          )}
+          <button
+            type="button"
+            onClick={handleLogout}
+            className="w-full h-11 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs font-bold text-white transition-colors"
+          >
+            تسجيل الخروج
+          </button>
+        </div>
+      </div>
     );
   }
 
@@ -837,6 +974,7 @@ export default function App() {
     .filter(
       (uid) =>
         uid !== currentUser.id &&
+        !usersMap[uid]?.isBanned &&
         !currentUser.blockedIds?.[uid] &&
         !usersMap[uid]?.blockedIds?.[currentUser.id]
     )
@@ -905,10 +1043,17 @@ export default function App() {
             <button
               type="button"
               onClick={() => setChatOpen(true)}
-              className="w-full flex items-center gap-3.5 px-3 py-3 rounded-xl text-sm font-medium text-zinc-300 hover:bg-zinc-900/60 transition-colors"
+              className="w-full flex items-center justify-between px-3 py-3 rounded-xl text-sm font-medium text-zinc-300 hover:bg-zinc-900/60 transition-colors"
             >
-              <MessengerIcon className="w-6 h-6" />
-              <span>المحادثات</span>
+              <span className="flex items-center gap-3.5">
+                <MessengerIcon className="w-6 h-6" />
+                <span>المحادثات</span>
+              </span>
+              {unreadMessagesCount > 0 && (
+                <span className="px-2 py-0.5 rounded-full bg-[#0095F6] text-[11px] font-bold text-white font-mono-num">
+                  {unreadMessagesCount}
+                </span>
+              )}
             </button>
 
             <button
@@ -1002,9 +1147,12 @@ export default function App() {
                   setChatOpen(true);
                 }}
                 aria-label="المحادثات"
-                className="min-h-[44px] min-w-[44px] flex items-center justify-center text-white"
+                className="relative min-h-[44px] min-w-[44px] flex items-center justify-center text-white"
               >
                 <MessengerIcon className="w-6 h-6" />
+                {unreadMessagesCount > 0 && (
+                  <span className="absolute top-2 right-2 w-2.5 h-2.5 rounded-full bg-[#0095F6] ring-2 ring-black" />
+                )}
               </button>
             </div>
           </header>
@@ -1144,6 +1292,8 @@ export default function App() {
                       }}
                       onToggleSave={handleToggleSave}
                       onReportPost={handleReportPost}
+                      onDeletePost={handleDeletePost}
+                      onRecordView={handleRecordVideoView}
                       onBlockUser={handleToggleBlockUser}
                       onOpenStory={handleOpenUserStory}
                       onOpenProfile={(uid) => {
@@ -1198,6 +1348,8 @@ export default function App() {
               onToggleFollow={handleToggleFollow}
               onBlockUser={handleToggleBlockUser}
               onOpenReport={setReportTarget}
+              onDeleteReel={handleDeletePost}
+              onRecordView={handleRecordVideoView}
               onOpenProfile={(uid) => {
                 setViewedProfileId(uid === currentUser.id ? null : uid);
                 setActiveTab('profile');
@@ -1221,18 +1373,26 @@ export default function App() {
                 setChatOpen(true);
               }}
               onOpenWallet={() => setWalletOpen(true)}
+              onOpenAdminRoom={() => setAdminRoomOpen(true)}
               onStartLive={() => setStartLiveModalOpen(true)}
               onSwitchAccount={handleSwitchAccount}
-              onOpenAddAccount={() => setAddAccountOpen(true)}
+              onOpenAddAccount={() => {
+                setSwitchPrefillIdentifier('');
+                setAddAccountOpen(true);
+              }}
               onLogout={handleLogout}
               onOpenPostDetail={(p) => setDetailPostId(p.id)}
+              onOpenProfile={(uid) => {
+                setViewedProfileId(uid === currentUser.id ? null : uid);
+                setActiveTab('profile');
+              }}
             />
           )}
         </main>
       </div>
 
       {/* Mobile Fixed Bottom Navigation Bar (5 Instagram Tabs) */}
-      <nav className="lg:hidden fixed bottom-0 inset-x-0 z-30 h-14 bg-black/95 backdrop-blur-md border-t border-zinc-900 grid grid-cols-5 items-center">
+      <nav className="lg:hidden fixed bottom-0 inset-x-0 z-30 h-14 bg-black/85 backdrop-blur-xl border-t border-zinc-900 grid grid-cols-5 items-center">
         <button
           type="button"
           onClick={() => {
@@ -1240,8 +1400,13 @@ export default function App() {
             setViewedProfileId(null);
           }}
           aria-label="الرئيسية"
-          className="h-full flex items-center justify-center text-white"
+          className={`relative h-full flex items-center justify-center transition-colors ${
+            activeTab === 'home' ? 'text-white' : 'text-zinc-400'
+          }`}
         >
+          {activeTab === 'home' && (
+            <span className="absolute top-0 inset-x-6 h-0.5 rounded-full bg-white" />
+          )}
           <HomeIcon filled={activeTab === 'home'} className="w-6 h-6" />
         </button>
 
@@ -1249,8 +1414,13 @@ export default function App() {
           type="button"
           onClick={() => setActiveTab('search')}
           aria-label="البحث"
-          className="h-full flex items-center justify-center text-white"
+          className={`relative h-full flex items-center justify-center transition-colors ${
+            activeTab === 'search' ? 'text-white' : 'text-zinc-400'
+          }`}
         >
+          {activeTab === 'search' && (
+            <span className="absolute top-0 inset-x-6 h-0.5 rounded-full bg-white" />
+          )}
           <SearchIcon filled={activeTab === 'search'} className="w-6 h-6" />
         </button>
 
@@ -1258,7 +1428,7 @@ export default function App() {
           type="button"
           onClick={() => setCreateOpen(true)}
           aria-label="نشر"
-          className="h-full flex items-center justify-center text-white"
+          className="h-full flex items-center justify-center text-white active:scale-90 transition-transform"
         >
           <CreateIcon className="w-6 h-6" />
         </button>
@@ -1267,8 +1437,13 @@ export default function App() {
           type="button"
           onClick={() => setActiveTab('reels')}
           aria-label="الريلز"
-          className="h-full flex items-center justify-center text-white"
+          className={`relative h-full flex items-center justify-center transition-colors ${
+            activeTab === 'reels' ? 'text-white' : 'text-zinc-400'
+          }`}
         >
+          {activeTab === 'reels' && (
+            <span className="absolute top-0 inset-x-6 h-0.5 rounded-full bg-white" />
+          )}
           <ReelsIcon filled={activeTab === 'reels'} className="w-6 h-6" />
         </button>
 
@@ -1279,8 +1454,11 @@ export default function App() {
             setActiveTab('profile');
           }}
           aria-label="الملف الشخصي"
-          className="h-full flex items-center justify-center"
+          className="relative h-full flex items-center justify-center"
         >
+          {activeTab === 'profile' && !viewedProfileId && (
+            <span className="absolute top-0 inset-x-6 h-0.5 rounded-full bg-white" />
+          )}
           <div className={`p-[1.5px] rounded-full ${activeTab === 'profile' ? 'ring-2 ring-white' : ''}`}>
             <Avatar src={currentUser.avatar} name={currentUser.fullName} size="xs" />
           </div>
@@ -1410,11 +1588,54 @@ export default function App() {
         <WalletModal
           currentUser={currentUser}
           onClose={() => setWalletOpen(false)}
-          onOpenAgentChat={() => {
-            setChatPartnerId(OFFICIAL_IDS.AGENT);
-            setChatOpen(true);
+        />
+      )}
+
+      {adminRoomOpen && isPrimaryAdminUser(currentUser) && (
+        <AdminRoomModal
+          currentUser={currentUser}
+          usersMap={usersMap}
+          onClose={() => setAdminRoomOpen(false)}
+          onOpenProfile={(uid) => {
+            setViewedProfileId(uid === currentUser.id ? null : uid);
+            setActiveTab('profile');
           }}
         />
+      )}
+
+      {reportDecisionModal && (
+        <div
+          className="fixed inset-0 z-[60] bg-black/85 backdrop-blur-md flex items-center justify-center p-4"
+          onClick={() => setReportDecisionModal(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm bg-zinc-950 border border-zinc-800 rounded-3xl p-6 space-y-4 text-center"
+          >
+            <div
+              className={`w-12 h-12 mx-auto rounded-full flex items-center justify-center text-xl font-bold ${
+                reportDecisionModal.decision === 'accepted'
+                  ? 'bg-emerald-500/15 border border-emerald-500/40 text-emerald-400'
+                  : 'bg-sky-500/15 border border-sky-500/40 text-sky-400'
+              }`}
+            >
+              {reportDecisionModal.decision === 'accepted' ? '✓' : 'i'}
+            </div>
+            <h3 className="text-base font-display font-bold text-white">
+              {reportDecisionModal.title}
+            </h3>
+            <p className="text-sm text-zinc-200 leading-relaxed bg-zinc-900/80 border border-zinc-800 rounded-2xl p-4">
+              {reportDecisionModal.message}
+            </p>
+            <button
+              type="button"
+              onClick={() => setReportDecisionModal(null)}
+              className="w-full h-11 rounded-xl bg-[#0095F6] hover:bg-[#1877F2] text-white text-sm font-bold transition-colors"
+            >
+              حسناً
+            </button>
+          </div>
+        </div>
       )}
 
       {notificationsOpen && (
@@ -1440,8 +1661,14 @@ export default function App() {
         <LiveStreamModal
           stream={activeLive}
           currentUser={currentUser}
+          users={usersList}
           usersMap={usersMap}
-          onClose={() => setActiveLive(null)}
+          initialStream={preacquiredLiveStream}
+          onClose={() => {
+            preacquiredLiveStream?.getTracks().forEach((t) => t.stop());
+            setPreacquiredLiveStream(null);
+            setActiveLive(null);
+          }}
           onShareLive={(st) => {
             const host = usersMap[st.hostId];
             openShareModal({
@@ -1512,6 +1739,89 @@ export default function App() {
         </div>
       )}
 
+      {/* Incoming TikTok-Style Live PK Battle Invite */}
+      {incomingBattleInvite && (
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4">
+          <div className="w-full max-w-xs bg-zinc-950 border border-zinc-800 rounded-3xl p-6 text-center space-y-5">
+            <Avatar
+              src={incomingBattleInvite.hostAvatar}
+              name={incomingBattleInvite.hostName}
+              size="xl"
+              className="mx-auto"
+            />
+            <div>
+              <p className="text-xs font-semibold text-amber-400">دعوة جولة لايف (PK Battle)</p>
+              <h3 className="text-lg font-display font-bold text-white mt-1">
+                {incomingBattleInvite.hostName}
+              </h3>
+              <p className="text-xs text-zinc-400 mt-1" dir="ltr">
+                @{incomingBattleInvite.hostUsername} · {Math.round(incomingBattleInvite.durationSec / 60)} دقائق
+              </p>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <button
+                type="button"
+                onClick={async () => {
+                  await update(
+                    ref(db, `battleInvites/${currentUser.id}/${incomingBattleInvite.id}`),
+                    { status: 'declined' }
+                  );
+                  setIncomingBattleInvite(null);
+                }}
+                className="h-11 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-white text-sm font-semibold"
+              >
+                رفض
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const now = Date.now();
+                  const endsAt = now + incomingBattleInvite.durationSec * 1000;
+                  await update(
+                    ref(db, `battleInvites/${currentUser.id}/${incomingBattleInvite.id}`),
+                    { status: 'accepted' }
+                  );
+                  await update(ref(db, `liveStreams/${incomingBattleInvite.streamId}`), {
+                    battle: {
+                      id: incomingBattleInvite.id,
+                      status: 'active',
+                      hostId: incomingBattleInvite.hostId,
+                      opponentId: currentUser.id,
+                      opponentName: currentUser.fullName,
+                      opponentUsername: currentUser.username,
+                      opponentAvatar: currentUser.avatar || '',
+                      durationSec: incomingBattleInvite.durationSec,
+                      startedAt: now,
+                      endsAt,
+                      hostScore: 0,
+                      opponentScore: 0,
+                    },
+                  });
+                  const targetStream = liveStreams.find(
+                    (l) => l.id === incomingBattleInvite.streamId
+                  );
+                  setActiveLive(
+                    targetStream || {
+                      id: incomingBattleInvite.streamId,
+                      hostId: incomingBattleInvite.hostId,
+                      title: `جولة لايف مع ${incomingBattleInvite.hostName}`,
+                      active: true,
+                      viewersCount: 1,
+                      likesCount: 0,
+                      startedAt: now,
+                    }
+                  );
+                  setIncomingBattleInvite(null);
+                }}
+                className="h-11 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-sm font-semibold"
+              >
+                قبول الجولة
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Start Live Prompt Modal */}
       {startLiveModalOpen && (
         <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4">
@@ -1573,9 +1883,9 @@ export default function App() {
             </div>
 
             <div className="flex items-center gap-2.5 p-2 rounded-xl bg-zinc-900/70 border border-zinc-800/80">
-              {sharePostTarget.mediaUrl && sharePostTarget.mediaType !== 'video' ? (
+              {sanitizeMediaUrl(sharePostTarget.mediaUrl) && sharePostTarget.mediaType !== 'video' ? (
                 <img
-                  src={sharePostTarget.mediaUrl}
+                  src={sanitizeMediaUrl(sharePostTarget.mediaUrl)}
                   alt=""
                   className="w-10 h-10 rounded-lg object-cover shrink-0"
                 />
@@ -1619,6 +1929,7 @@ export default function App() {
                 .filter(
                   (u) =>
                     u.id !== currentUser.id &&
+                    !u.isBanned &&
                     !currentUser.blockedIds?.[u.id] &&
                     !u.blockedIds?.[currentUser.id]
                 )
@@ -1711,6 +2022,8 @@ export default function App() {
               }}
               onToggleSave={handleToggleSave}
               onReportPost={handleReportPost}
+              onDeletePost={handleDeletePost}
+              onRecordView={handleRecordVideoView}
               onBlockUser={handleToggleBlockUser}
               onOpenStory={handleOpenUserStory}
               onOpenProfile={(uid) => {
@@ -1727,10 +2040,13 @@ export default function App() {
       {addAccountOpen && (
         <AuthScreen
           isModal
-          onClose={() => setAddAccountOpen(false)}
+          initialIdentifier={switchPrefillIdentifier}
+          onClose={() => {
+            setAddAccountOpen(false);
+            setSwitchPrefillIdentifier('');
+          }}
           onSuccess={handleAuthSuccess}
           savedAccounts={savedAccounts}
-          onSwitchAccount={handleSwitchAccount}
         />
       )}
 

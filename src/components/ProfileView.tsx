@@ -1,24 +1,29 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
+import { uploadToCloudinary } from '../lib/cloudinary';
 import {
   db,
   formatCompactNumber,
   get,
   isOfficialReservedHandle,
+  isPrimaryAdminUser,
   normalizeUsername,
   ref,
   remove,
   set,
   update,
 } from '../lib/firebase';
+import { isSafeUploadFile, sanitizeMediaUrl } from '../lib/urlSafety';
 import { FlostaUser, PostItem, SavedSession } from '../types';
 import { encodeContactKey, normalizePhone } from './AuthScreen';
 import { Avatar, UserNameBadge } from './Avatar';
 import {
   BookmarkIcon,
   CloseIcon,
+  EyeIcon,
   LiveRadioIcon,
   MenuLinesIcon,
   MoreDotsIcon,
+  VerifiedBadge,
   WalletIcon,
 } from './Icons';
 import { ReportTarget } from './ReportModal';
@@ -35,11 +40,13 @@ interface ProfileViewProps {
   onOpenReport: (target: ReportTarget) => void;
   onOpenChat: (userId: string) => void;
   onOpenWallet: () => void;
+  onOpenAdminRoom?: () => void;
   onStartLive: () => void;
   onSwitchAccount: (userId: string) => Promise<void>;
   onOpenAddAccount: () => void;
   onLogout: () => void;
   onOpenPostDetail: (post: PostItem) => void;
+  onOpenProfile: (userId: string) => void;
 }
 
 export const ProfileView: React.FC<ProfileViewProps> = ({
@@ -54,13 +61,19 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   onOpenReport,
   onOpenChat,
   onOpenWallet,
+  onOpenAdminRoom,
   onStartLive,
   onSwitchAccount,
   onOpenAddAccount,
   onLogout,
   onOpenPostDetail,
+  onOpenProfile,
 }) => {
   const isOwnProfile = profileUser.id === currentUser.id;
+  const isFlostaAdmin = isOwnProfile && isPrimaryAdminUser(currentUser);
+  const isIdentityLocked = Boolean(
+    currentUser.verified || currentUser.identityLocked || currentUser.isOfficial
+  );
   const isFollowing = Boolean(currentUser.followingIds?.[profileUser.id]);
   const isBlocked = Boolean(currentUser.blockedIds?.[profileUser.id]);
   const blockedUserIds = Object.keys(currentUser.blockedIds || {}).filter(
@@ -73,6 +86,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [blockedListOpen, setBlockedListOpen] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
   const [switcherOpen, setSwitcherOpen] = useState(false);
+  const [followListKind, setFollowListKind] = useState<'followers' | 'following' | null>(null);
+  const [followSearch, setFollowSearch] = useState('');
 
   // Edit Profile form
   const [fullName, setFullName] = useState(currentUser.fullName);
@@ -81,6 +96,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [phone, setPhone] = useState(currentUser.phone || '');
   const [bio, setBio] = useState(currentUser.bio || '');
   const [avatar, setAvatar] = useState(currentUser.avatar);
+  const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [editError, setEditError] = useState('');
   const [saving, setSaving] = useState(false);
 
@@ -90,42 +106,71 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const displayedItems =
     tab === 'posts' ? userPosts : tab === 'reels' ? userReels : isOwnProfile ? savedPosts : [];
 
-  const handleAvatarUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const followerUsers = useMemo(() => {
+    const ids = Object.keys(profileUser.followerIds || {}).filter(
+      (uid) => Boolean(profileUser.followerIds?.[uid])
+    );
+    return ids
+      .map((uid) => usersMap[uid])
+      .filter((u): u is FlostaUser => Boolean(u) && !u.isBanned);
+  }, [profileUser.followerIds, usersMap]);
+
+  const followingUsers = useMemo(() => {
+    const ids = Object.keys(profileUser.followingIds || {}).filter(
+      (uid) => Boolean(profileUser.followingIds?.[uid])
+    );
+    return ids
+      .map((uid) => usersMap[uid])
+      .filter((u): u is FlostaUser => Boolean(u) && !u.isBanned);
+  }, [profileUser.followingIds, usersMap]);
+
+  const handleAvatarUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
-    if (file.size > 4 * 1024 * 1024) {
-      setEditError('حجم الصورة كبير جداً (الحد 4 ميجابايت).');
+    if (!isSafeUploadFile(file, 'image')) {
+      setEditError('يرجى اختيار صورة صالحة بصيغة JPG أو PNG أو WebP أو GIF.');
       return;
     }
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setAvatar(reader.result);
-      }
-    };
-    reader.readAsDataURL(file);
+    if (file.size > 15 * 1024 * 1024) {
+      setEditError('حجم الصورة كبير جداً (الحد 15 ميجابايت).');
+      return;
+    }
+    setEditError('');
+    setUploadingAvatar(true);
+    try {
+      const cloudUrl = await uploadToCloudinary(file, 'image');
+      setAvatar(cloudUrl);
+    } catch {
+      setEditError('تعذر رفع الصورة الشخصية إلى التخزين السحابي.');
+    } finally {
+      setUploadingAvatar(false);
+    }
   };
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     setEditError('');
-    const cleanNew = normalizeUsername(username);
+    const effectiveUsername = isIdentityLocked
+      ? currentUser.username
+      : normalizeUsername(username);
+    const effectiveFullName = isIdentityLocked ? currentUser.fullName : fullName.trim();
     const cleanEmail = email.trim().toLowerCase();
     const cleanPhone = normalizePhone(phone);
 
-    if (cleanNew.length < 3) {
+    if (effectiveUsername.length < 3) {
       setEditError('اسم المستخدم يجب أن يكون 3 أحرف إنجليزية على الأقل.');
       return;
     }
-    if (!currentUser.isOfficial && isOfficialReservedHandle(cleanNew)) {
+    if (!currentUser.isOfficial && isOfficialReservedHandle(effectiveUsername)) {
       setEditError('هذا اليوزر محجوز ومثبت للحسابات الرسمية في فلوستا ولا يمكن استخدامه.');
       return;
     }
-    if (currentUser.isOfficial && cleanNew !== currentUser.username) {
-      setEditError('لا يمكن تغيير اسم المستخدم للحسابات الرسمية المثبتة.');
+    if (isIdentityLocked && (normalizeUsername(username) !== currentUser.username || fullName.trim() !== currentUser.fullName)) {
+      setEditError('تم قفل تعديل الاسم الكامل واسم المستخدم بعد التوثيق لمنع انتحال الشخصيات.');
       return;
     }
-    if (fullName.trim().length < 2) {
+    if (effectiveFullName.length < 2) {
       setEditError('يرجى كتابة الاسم الكامل.');
       return;
     }
@@ -140,8 +185,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
     setSaving(true);
     try {
-      if (cleanNew !== currentUser.username) {
-        const snap = await get(ref(db, `usernames/${cleanNew}`));
+      if (effectiveUsername !== currentUser.username) {
+        const snap = await get(ref(db, `usernames/${effectiveUsername}`));
         if (snap.exists() && snap.val() !== currentUser.id) {
           setEditError('اسم المستخدم محجوز لحساب آخر، اختر اسماً فريداً.');
           setSaving(false);
@@ -149,7 +194,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         }
         const allNamesSnap = await get(ref(db, 'usernames'));
         const allNames = (allNamesSnap.val() || {}) as Record<string, string>;
-        const canonicalNew = cleanNew.replace(/[._]/g, '');
+        const canonicalNew = effectiveUsername.replace(/[._]/g, '');
         const hasLookalike = Object.entries(allNames).some(
           ([existingName, ownerId]) =>
             ownerId !== currentUser.id &&
@@ -161,7 +206,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           return;
         }
         await remove(ref(db, `usernames/${currentUser.username}`));
-        await set(ref(db, `usernames/${cleanNew}`), currentUser.id);
+        await set(ref(db, `usernames/${effectiveUsername}`), currentUser.id);
       }
 
       if (cleanEmail && cleanEmail !== (currentUser.email || '')) {
@@ -183,8 +228,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       }
 
       const updates: Record<string, unknown> = {
-        [`users/${currentUser.id}/fullName`]: fullName.trim(),
-        [`users/${currentUser.id}/username`]: cleanNew,
+        [`users/${currentUser.id}/fullName`]: effectiveFullName,
+        [`users/${currentUser.id}/username`]: effectiveUsername,
         [`users/${currentUser.id}/bio`]: bio.trim(),
         [`users/${currentUser.id}/avatar`]: avatar,
         [`users/${currentUser.id}/email`]: cleanEmail || null,
@@ -269,18 +314,34 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             </p>
             <p className="text-xs text-zinc-400">منشور</p>
           </div>
-          <div>
+          <button
+            type="button"
+            onClick={() => {
+              setFollowSearch('');
+              setFollowListKind('followers');
+            }}
+            className="rounded-xl py-1 hover:bg-zinc-900/70 transition-colors cursor-pointer"
+          >
             <p className="text-base sm:text-lg font-bold text-white font-mono-num">
-              {formatCompactNumber(profileUser.followersCount || 0)}
+              {formatCompactNumber(
+                Math.max(profileUser.followersCount || 0, followerUsers.length)
+              )}
             </p>
             <p className="text-xs text-zinc-400">متابع</p>
-          </div>
-          <div>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setFollowSearch('');
+              setFollowListKind('following');
+            }}
+            className="rounded-xl py-1 hover:bg-zinc-900/70 transition-colors cursor-pointer"
+          >
             <p className="text-base sm:text-lg font-bold text-white font-mono-num">
-              {Object.keys(profileUser.followingIds || {}).length}
+              {followingUsers.length}
             </p>
             <p className="text-xs text-zinc-400">يتابع</p>
-          </div>
+          </button>
         </div>
       </div>
 
@@ -300,56 +361,70 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       </div>
 
       {/* Action Buttons */}
-      <div className="flex items-center gap-2 mb-6">
-        {isOwnProfile ? (
-          <>
-            <button
-              type="button"
-              onClick={openEditModal}
-              className="flex-1 h-10 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs font-semibold text-white transition-colors"
-            >
-              تعديل الملف الشخصي
-            </button>
-            <button
-              type="button"
-              onClick={onOpenWallet}
-              className="flex-1 h-10 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs font-semibold text-white transition-colors"
-            >
-              محفظة فلوستا
-            </button>
-          </>
-        ) : isBlocked ? (
-          <div className="w-full p-3 rounded-2xl bg-zinc-950 border border-zinc-800 flex items-center justify-between gap-3">
-            <p className="text-xs text-zinc-400">لقد قمت بحظر هذا الحساب</p>
-            <button
-              type="button"
-              onClick={() => onToggleBlockUser(profileUser.id)}
-              className="px-4 h-9 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs font-semibold text-emerald-400 transition-colors shrink-0"
-            >
-              إلغاء الحظر
-            </button>
-          </div>
-        ) : (
-          <>
-            <button
-              type="button"
-              onClick={() => onToggleFollow(profileUser.id)}
-              className={`flex-1 h-10 rounded-xl text-xs font-semibold transition-colors ${
-                isFollowing
-                  ? 'bg-zinc-900 border border-zinc-800 text-white hover:bg-zinc-800'
-                  : 'bg-[#0095F6] hover:bg-[#1877F2] text-white'
-              }`}
-            >
-              {isFollowing ? 'تتابعه' : 'متابعة'}
-            </button>
-            <button
-              type="button"
-              onClick={() => onOpenChat(profileUser.id)}
-              className="flex-1 h-10 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs font-semibold text-white transition-colors"
-            >
-              مراسلة
-            </button>
-          </>
+      <div className="space-y-2 mb-6">
+        <div className="flex items-center gap-2">
+          {isOwnProfile ? (
+            <>
+              <button
+                type="button"
+                onClick={openEditModal}
+                className="flex-1 h-10 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs font-semibold text-white transition-colors"
+              >
+                تعديل الملف الشخصي
+              </button>
+              <button
+                type="button"
+                onClick={onOpenWallet}
+                className="flex-1 h-10 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs font-semibold text-white transition-colors"
+              >
+                محفظة فلوستا
+              </button>
+            </>
+          ) : isBlocked ? (
+            <div className="w-full p-3 rounded-2xl bg-zinc-950 border border-zinc-800 flex items-center justify-between gap-3">
+              <p className="text-xs text-zinc-400">لقد قمت بحظر هذا الحساب</p>
+              <button
+                type="button"
+                onClick={() => onToggleBlockUser(profileUser.id)}
+                className="px-4 h-9 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs font-semibold text-emerald-400 transition-colors shrink-0"
+              >
+                إلغاء الحظر
+              </button>
+            </div>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() => onToggleFollow(profileUser.id)}
+                className={`flex-1 h-10 rounded-xl text-xs font-semibold transition-colors ${
+                  isFollowing
+                    ? 'bg-zinc-900 border border-zinc-800 text-white hover:bg-zinc-800'
+                    : 'bg-[#0095F6] hover:bg-[#1877F2] text-white'
+                }`}
+              >
+                {isFollowing ? 'تتابعه' : 'متابعة'}
+              </button>
+              <button
+                type="button"
+                onClick={() => onOpenChat(profileUser.id)}
+                className="flex-1 h-10 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs font-semibold text-white transition-colors"
+              >
+                مراسلة
+              </button>
+            </>
+          )}
+        </div>
+
+        {/* Exclusive Admin Room Button for @flosta ONLY */}
+        {isFlostaAdmin && onOpenAdminRoom && (
+          <button
+            type="button"
+            onClick={onOpenAdminRoom}
+            className="w-full h-11 rounded-xl bg-gradient-to-l from-[#0095F6] to-sky-600 hover:from-[#1877F2] hover:to-sky-500 text-white text-xs font-bold flex items-center justify-center gap-2 shadow-lg transition-all"
+          >
+            <VerifiedBadge className="w-4 h-4" />
+            <span>غرفة الإدارة الخاصة</span>
+          </button>
         )}
       </div>
 
@@ -397,25 +472,52 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         </div>
       ) : (
         <div className="grid grid-cols-3 gap-1">
-          {displayedItems.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => onOpenPostDetail(item)}
-              className="aspect-square bg-zinc-950 overflow-hidden relative group"
-            >
-              {item.mediaType === 'video' ? (
-                <video src={item.mediaUrl} className="w-full h-full object-cover" />
-              ) : (
-                <img
-                  src={item.mediaUrl}
-                  alt={item.caption}
-                  referrerPolicy="no-referrer"
-                  className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
-                />
-              )}
-            </button>
-          ))}
+          {displayedItems.map((item) => {
+            const itemViewsCount = Math.max(
+              item.viewsCount || 0,
+              Object.keys(item.viewedBy || {}).length
+            );
+            const showViewOverlay = item.mediaType === 'video' || item.type === 'reel';
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => onOpenPostDetail(item)}
+                className="aspect-square bg-zinc-950 overflow-hidden relative group"
+              >
+                {item.mediaType === 'video' ? (
+                  <>
+                    <video
+                      src={sanitizeMediaUrl(item.mediaUrl)}
+                      preload="metadata"
+                      muted
+                      playsInline
+                      className="w-full h-full object-cover"
+                    />
+                    <span className="absolute top-2 left-2 w-6 h-6 rounded-full bg-black/60 backdrop-blur-sm border border-white/20 flex items-center justify-center text-white">
+                      <svg viewBox="0 0 24 24" fill="currentColor" className="w-3 h-3">
+                        <path d="M8 5v14l11-7z" />
+                      </svg>
+                    </span>
+                  </>
+                ) : (
+                  <img
+                    src={sanitizeMediaUrl(item.mediaUrl)}
+                    alt={item.caption}
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
+                  />
+                )}
+
+                {showViewOverlay && (
+                  <div className="absolute inset-x-0 bottom-0 px-2 py-1.5 bg-gradient-to-t from-black/80 via-black/40 to-transparent flex items-center gap-1 text-[11px] font-bold text-white">
+                    <EyeIcon className="w-3.5 h-3.5 text-white/90 shrink-0" />
+                    <span className="font-mono-num">{formatCompactNumber(itemViewsCount)}</span>
+                  </div>
+                )}
+              </button>
+            );
+          })}
         </div>
       )}
 
@@ -430,6 +532,20 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             className="w-full sm:max-w-sm bg-zinc-950 border-t sm:border border-zinc-800 rounded-t-3xl sm:rounded-2xl p-4 space-y-1.5"
           >
             <div className="w-10 h-1 bg-zinc-700 rounded-full mx-auto mb-3 sm:hidden" />
+
+            {isFlostaAdmin && onOpenAdminRoom && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  onOpenAdminRoom();
+                }}
+                className="w-full flex items-center justify-between px-4 py-3.5 rounded-xl bg-sky-500/10 hover:bg-sky-500/20 text-sm font-bold text-sky-300 transition-colors"
+              >
+                <span>غرفة الإدارة الخاصة</span>
+                <VerifiedBadge className="w-5 h-5" />
+              </button>
+            )}
 
             <button
               type="button"
@@ -535,31 +651,53 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               <span className="w-9" />
             </div>
 
-            <form onSubmit={handleSaveProfile} className="p-5 space-y-4">
+            <form onSubmit={handleSaveProfile} className="p-5 space-y-4 max-h-[82vh] overflow-y-auto">
               <div className="flex flex-col items-center gap-2.5">
                 <Avatar src={avatar} name={fullName} size="xl" />
                 <label className="text-xs font-semibold text-[#0095F6] cursor-pointer hover:underline">
-                  تغيير الصورة الشخصية
-                  <input type="file" accept="image/*" onChange={handleAvatarUpload} className="hidden" />
+                  {uploadingAvatar ? 'جاري رفع الصورة السحابية...' : 'تغيير الصورة الشخصية'}
+                  <input
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp,image/gif"
+                    disabled={uploadingAvatar}
+                    onChange={handleAvatarUpload}
+                    className="hidden"
+                  />
                 </label>
               </div>
 
+              {isIdentityLocked && (
+                <div className="p-2.5 rounded-xl bg-sky-500/10 border border-sky-500/30 text-[11px] text-sky-300 leading-relaxed">
+                  تم قفل تعديل الاسم الكامل واسم المستخدم بعد التوثيق لحماية هويتك ومنع انتحال الشخصيات.
+                </div>
+              )}
+
               <div>
-                <label className="block text-xs text-zinc-400 mb-1.5">الاسم الكامل</label>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="block text-xs text-zinc-400">الاسم الكامل</label>
+                  {isIdentityLocked && (
+                    <span className="text-[11px] text-sky-400 font-semibold">مقفل بالتوثيق</span>
+                  )}
+                </div>
                 <input
                   type="text"
                   value={fullName}
-                  onChange={(e) => setFullName(e.target.value)}
+                  readOnly={isIdentityLocked}
+                  onChange={(e) => {
+                    if (!isIdentityLocked) setFullName(e.target.value);
+                  }}
                   required
-                  className="w-full h-11 px-3.5 rounded-xl bg-zinc-900 border border-zinc-800 text-sm text-white focus:outline-none focus:border-sky-500"
+                  className={`w-full h-11 px-3.5 rounded-xl bg-zinc-900 border border-zinc-800 text-sm text-white focus:outline-none focus:border-sky-500 ${
+                    isIdentityLocked ? 'opacity-65 cursor-not-allowed' : ''
+                  }`}
                 />
               </div>
 
               <div>
                 <div className="flex items-center justify-between mb-1.5">
                   <label className="block text-xs text-zinc-400">اسم المستخدم</label>
-                  {currentUser.isOfficial && (
-                    <span className="text-[11px] text-sky-400 font-semibold">مثبت للحساب الرسمي</span>
+                  {isIdentityLocked && (
+                    <span className="text-[11px] text-sky-400 font-semibold">مقفل بالتوثيق</span>
                   )}
                 </div>
                 <div className="relative">
@@ -567,13 +705,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                     type="text"
                     dir="ltr"
                     value={username}
-                    readOnly={Boolean(currentUser.isOfficial)}
+                    readOnly={isIdentityLocked}
                     onChange={(e) => {
-                      if (!currentUser.isOfficial) setUsername(e.target.value);
+                      if (!isIdentityLocked) setUsername(e.target.value);
                     }}
                     required
                     className={`w-full h-11 pl-3.5 pr-8 rounded-xl bg-zinc-900 border border-zinc-800 text-sm text-white text-left focus:outline-none focus:border-sky-500 ${
-                      currentUser.isOfficial ? 'opacity-65 cursor-not-allowed' : ''
+                      isIdentityLocked ? 'opacity-65 cursor-not-allowed' : ''
                     }`}
                   />
                   <span className="absolute right-3 top-1/2 -translate-y-1/2 text-zinc-500 text-sm">@</span>
@@ -619,10 +757,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
               <button
                 type="submit"
-                disabled={saving}
+                disabled={saving || uploadingAvatar}
                 className="w-full h-11 rounded-xl bg-[#0095F6] hover:bg-[#1877F2] disabled:opacity-50 text-white text-sm font-semibold transition-colors"
               >
-                {saving ? 'جاري الحفظ...' : 'حفظ التعديلات'}
+                {saving ? 'جاري الحفظ...' : uploadingAvatar ? 'جاري رفع الصورة...' : 'حفظ التعديلات'}
               </button>
             </form>
           </div>
@@ -816,6 +954,131 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   );
                 })
               )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Followers / Following Interactive Modal */}
+      {followListKind && (
+        <div
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-end sm:items-center justify-center"
+          onClick={() => setFollowListKind(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-md h-[76vh] bg-zinc-950 border-t sm:border border-zinc-800 rounded-t-3xl sm:rounded-2xl p-4 flex flex-col gap-3"
+          >
+            <div className="flex items-center justify-between pb-2 border-b border-zinc-900">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setFollowListKind('followers')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${
+                    followListKind === 'followers'
+                      ? 'bg-zinc-800 text-white'
+                      : 'text-zinc-400 hover:text-white'
+                  }`}
+                >
+                  المتابِعون ({followerUsers.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFollowListKind('following')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${
+                    followListKind === 'following'
+                      ? 'bg-zinc-800 text-white'
+                      : 'text-zinc-400 hover:text-white'
+                  }`}
+                >
+                  يتابع ({followingUsers.length})
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={() => setFollowListKind(null)}
+                className="text-zinc-400 hover:text-white"
+              >
+                <CloseIcon className="w-5 h-5" />
+              </button>
+            </div>
+
+            <input
+              type="text"
+              value={followSearch}
+              onChange={(e) => setFollowSearch(e.target.value)}
+              placeholder="ابحث في القائمة..."
+              className="w-full h-9 px-3 rounded-xl bg-zinc-900 border border-zinc-800 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-zinc-700"
+            />
+
+            <div className="flex-1 overflow-y-auto space-y-2">
+              {(() => {
+                const rawList =
+                  followListKind === 'followers' ? followerUsers : followingUsers;
+                const q = followSearch.trim().toLowerCase().replace(/^@+/, '');
+                const visibleList = q
+                  ? rawList.filter(
+                      (u) =>
+                        u.fullName.toLowerCase().includes(q) ||
+                        u.username.toLowerCase().includes(q)
+                    )
+                  : rawList;
+
+                if (visibleList.length === 0) {
+                  return (
+                    <p className="text-center text-xs text-zinc-500 py-12">
+                      {followListKind === 'followers'
+                        ? 'لا يوجد متابعون في القائمة حالياً'
+                        : 'لا يتابع أي حساب حالياً'}
+                    </p>
+                  );
+                }
+
+                return visibleList.map((u) => {
+                  const amFollowing = Boolean(currentUser.followingIds?.[u.id]);
+                  return (
+                    <div
+                      key={u.id}
+                      className="flex items-center justify-between gap-2.5 p-2.5 rounded-xl bg-zinc-900/60 border border-zinc-800/80"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setFollowListKind(null);
+                          onOpenProfile(u.id);
+                        }}
+                        className="flex items-center gap-2.5 min-w-0 flex-1 text-right"
+                      >
+                        <Avatar src={u.avatar} name={u.fullName} size="sm" />
+                        <div className="min-w-0">
+                          <UserNameBadge
+                            name={u.fullName}
+                            verified={u.verified}
+                            className="text-xs font-bold text-white"
+                          />
+                          <p className="text-[11px] text-zinc-400 truncate" dir="ltr">
+                            @{u.username}
+                          </p>
+                        </div>
+                      </button>
+
+                      {u.id !== currentUser.id && (
+                        <button
+                          type="button"
+                          onClick={() => onToggleFollow(u.id)}
+                          className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold shrink-0 transition-colors ${
+                            amFollowing
+                              ? 'bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700'
+                              : 'bg-[#0095F6] hover:bg-[#1877F2] text-white'
+                          }`}
+                        >
+                          {amFollowing ? 'تتابعه' : 'متابعة'}
+                        </button>
+                      )}
+                    </div>
+                  );
+                });
+              })()}
             </div>
           </div>
         </div>

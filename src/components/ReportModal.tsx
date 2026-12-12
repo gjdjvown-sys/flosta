@@ -1,7 +1,9 @@
 import React, { useState } from 'react';
+import { uploadToCloudinary } from '../lib/cloudinary';
 import { db, getChatId, OFFICIAL_IDS, push, ref, set } from '../lib/firebase';
+import { isSafeUploadFile } from '../lib/urlSafety';
 import { FlostaUser } from '../types';
-import { CloseIcon } from './Icons';
+import { CloseIcon, ImageIcon } from './Icons';
 
 export interface ReportTarget {
   targetType: 'post' | 'reel' | 'story' | 'user' | 'comment' | 'chat';
@@ -52,15 +54,37 @@ export const ReportModal: React.FC<ReportModalProps> = ({
 }) => {
   const [selectedReason, setSelectedReason] = useState<string>('');
   const [details, setDetails] = useState('');
+  const [evidenceFile, setEvidenceFile] = useState<File | null>(null);
+  const [evidencePreview, setEvidencePreview] = useState<string>('');
   const [submitting, setSubmitting] = useState(false);
   const [submittedDone, setSubmittedDone] = useState(false);
   const [blockedNow, setBlockedNow] = useState(isAlreadyBlocked);
+  const [errorMsg, setErrorMsg] = useState('');
+
+  const handleEvidencePick = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!isSafeUploadFile(file, 'image') || file.size > 15 * 1024 * 1024) {
+      setErrorMsg('يرجى اختيار صورة صالحة (JPG/PNG/WebP/GIF) بحجم أقل من 15 ميجابايت.');
+      return;
+    }
+    setErrorMsg('');
+    if (evidencePreview.startsWith('blob:')) URL.revokeObjectURL(evidencePreview);
+    setEvidenceFile(file);
+    setEvidencePreview(URL.createObjectURL(file));
+  };
 
   const handleSubmit = async (reasonOverride?: string) => {
     const reason = (reasonOverride || selectedReason).trim();
     if (!reason || submitting) return;
     setSubmitting(true);
     try {
+      let evidenceUrl = '';
+      if (evidenceFile) {
+        evidenceUrl = await uploadToCloudinary(evidenceFile, 'image').catch(() => '');
+      }
+
       const reportRef = push(ref(db, 'reports'));
       const now = Date.now();
       await set(reportRef, {
@@ -68,10 +92,16 @@ export const ReportModal: React.FC<ReportModalProps> = ({
         targetType: target.targetType,
         targetId: target.targetId,
         targetUserId: target.targetUserId,
+        targetUsername: target.targetUsername || '',
+        targetUserName: target.targetUserName || '',
         reporterId: currentUser.id,
+        reporterUsername: currentUser.username,
+        reporterName: currentUser.fullName,
         reason,
+        status: 'pending',
         ...(details.trim() ? { details: details.trim() } : {}),
-        ...(target.previewText ? { previewText: target.previewText.slice(0, 120) } : {}),
+        ...(target.previewText ? { previewText: target.previewText.slice(0, 180) } : {}),
+        ...(evidenceUrl ? { evidenceUrl } : {}),
         createdAt: now,
       });
 
@@ -81,6 +111,7 @@ export const ReportModal: React.FC<ReportModalProps> = ({
         id: msgRef.key || String(now),
         senderId: currentUser.id,
         text: `بلاغ رسمي (${TYPE_TITLE_MAP[target.targetType]}) ضد @${target.targetUsername || target.targetUserId}\nالسبب: ${reason}${details.trim() ? `\nالتفاصيل: ${details.trim()}` : ''}`,
+        ...(evidenceUrl ? { imageUrl: evidenceUrl } : {}),
         createdAt: now,
       });
 
@@ -125,7 +156,7 @@ export const ReportModal: React.FC<ReportModalProps> = ({
             <div className="space-y-1">
               <h4 className="text-base font-display font-bold text-white">شكراً لإبلاغنا</h4>
               <p className="text-xs text-zinc-400 leading-relaxed">
-                وصل بلاغك إلى فريق الأمان في فلوستا (@flosta) وسيتم فحصه واتخاذ الإجراء المناسب وفق معايير المجتمع.
+                وصل بلاغك مع الأدلة المرفقة إلى غرفة الإدارة الخاصة (@flosta) وسيتم الرد عليك بإشعار رسمي فور المراجعة.
               </p>
             </div>
 
@@ -191,7 +222,7 @@ export const ReportModal: React.FC<ReportModalProps> = ({
             </div>
 
             {selectedReason && (
-              <div className="space-y-2 pt-1">
+              <div className="space-y-2.5 pt-1">
                 <textarea
                   rows={2}
                   value={details}
@@ -199,13 +230,36 @@ export const ReportModal: React.FC<ReportModalProps> = ({
                   placeholder="تفاصيل إضافية (اختياري)..."
                   className="w-full p-3 rounded-xl bg-zinc-900 border border-zinc-800 text-xs text-white placeholder:text-zinc-500 resize-none focus:outline-none focus:border-sky-500"
                 />
+
+                <div className="flex items-center justify-between gap-2">
+                  <label className="inline-flex items-center gap-2 px-3 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs text-zinc-200 cursor-pointer">
+                    <ImageIcon className="w-4 h-4 text-sky-400" />
+                    <span>{evidenceFile ? 'تغيير صورة الدليل' : 'إرفاق لقطة شاشة كدليل (اختياري)'}</span>
+                    <input
+                      type="file"
+                      accept="image/jpeg,image/png,image/webp,image/gif"
+                      onChange={handleEvidencePick}
+                      className="hidden"
+                    />
+                  </label>
+                  {evidencePreview && (
+                    <img
+                      src={evidencePreview}
+                      alt="دليل البلاغ"
+                      className="w-10 h-10 rounded-lg object-cover border border-zinc-700"
+                    />
+                  )}
+                </div>
+
+                {errorMsg && <p className="text-[11px] text-rose-400">{errorMsg}</p>}
+
                 <button
                   type="button"
                   disabled={submitting}
                   onClick={() => handleSubmit()}
                   className="w-full h-11 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-xs font-bold text-white transition-colors"
                 >
-                  {submitting ? 'جاري إرسال البلاغ...' : 'إرسال البلاغ الآن'}
+                  {submitting ? 'جاري رفع الدليل وإرسال البلاغ...' : 'إرسال البلاغ الآن'}
                 </button>
               </div>
             )}

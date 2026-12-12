@@ -26,6 +26,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
     const list = users.filter(
       (u) =>
         u.id !== currentUser.id &&
+        !u.isBanned &&
         !currentUser.blockedIds?.[u.id] &&
         !u.blockedIds?.[currentUser.id]
     );

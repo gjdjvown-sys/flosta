@@ -12,9 +12,15 @@ export interface FlostaUser {
   avatar: string;
   passwordHash: string;
   verified: boolean;
+  verifiedAt?: number;
+  identityLocked?: boolean;
+  isBanned?: boolean;
+  bannedAt?: number;
+  bannedReason?: string;
   isOfficial?: boolean;
   officialRole?: OfficialRole;
   followersCount: number;
+  initialFollowersBoosted?: boolean;
   followingIds: Record<string, boolean>;
   followerIds: Record<string, boolean>;
   blockedIds?: Record<string, boolean>;
@@ -133,19 +139,41 @@ export interface PostItem {
   mediaUrl: string;
   mediaType: 'image' | 'video';
   caption: string;
+  trimStart?: number;
+  trimEnd?: number;
   likes: Record<string, boolean>;
   comments?: Record<string, PostComment>;
   sharesCount: number;
+  viewsCount?: number;
+  viewedBy?: Record<string, boolean>;
+  autoBoosted?: boolean;
   createdAt: number;
 }
 
-export type ChatThemeId = 'default' | 'midnight' | 'emerald' | 'crimson' | 'amber';
+export type ChatThemeId =
+  | 'default'
+  | 'love'
+  | 'lollipop'
+  | 'ocean'
+  | 'lavender'
+  | 'sunset'
+  | 'midnight'
+  | 'emerald'
+  | 'crimson'
+  | 'amber'
+  | 'monochrome';
 
 export interface ChatMessage {
   id: string;
   senderId: string;
   text?: string;
   imageUrl?: string;
+  videoUrl?: string;
+  mediaType?: 'image' | 'video';
+  viewOnce?: boolean;
+  viewOnceConsumed?: boolean;
+  viewedBy?: Record<string, boolean>;
+  isSystemAlert?: boolean;
   audioUrl?: string;
   audioDuration?: number;
   deletedFor?: Record<string, boolean>;
@@ -181,18 +209,79 @@ export interface ChatMessage {
   createdAt: number;
 }
 
+export interface GroupMemberInfo {
+  role: 'creator' | 'member';
+  status: 'active' | 'requested';
+  joinedAt: number;
+}
+
+export interface GroupChat {
+  id: string;
+  name: string;
+  avatar: string;
+  creatorId: string;
+  members: Record<string, GroupMemberInfo>;
+  theme?: ChatThemeId;
+  wallpapers?: Record<string, string>;
+  createdAt: number;
+  lastMessageText?: string;
+  lastMessageAt?: number;
+}
+
+export interface ReportItem {
+  id: string;
+  targetType: 'post' | 'reel' | 'story' | 'user' | 'comment' | 'chat';
+  targetId: string;
+  targetUserId: string;
+  targetUsername?: string;
+  targetUserName?: string;
+  reporterId: string;
+  reporterUsername?: string;
+  reporterName?: string;
+  reason: string;
+  details?: string;
+  previewText?: string;
+  evidenceUrl?: string;
+  status?: 'pending' | 'accepted' | 'rejected';
+  resolvedAt?: number;
+  createdAt: number;
+}
+
+export interface WithdrawalRequest {
+  id: string;
+  userId: string;
+  username: string;
+  fullName: string;
+  avatar: string;
+  method: string;
+  walletNumber: string;
+  amountUsd: number;
+  status: 'pending' | 'paid';
+  paidAt?: number;
+  createdAt: number;
+}
+
 export interface CallSession {
   id: string;
   callerId: string;
   calleeId: string;
   mode: 'audio' | 'video';
   status: 'ringing' | 'connected' | 'ended';
-  participants: Record<string, { name: string; muted?: boolean; cameraOff?: boolean }>;
+  participants: Record<
+    string,
+    { name: string; muted?: boolean; cameraOff?: boolean; screenSharing?: boolean }
+  >;
   webrtc?: {
     offer?: string;
     answer?: string;
     callerCandidates?: Record<string, string>;
     calleeCandidates?: Record<string, string>;
+    renegotiate?: {
+      id: string;
+      from: string;
+      offer: string;
+      answer?: string;
+    };
   };
   createdAt: number;
 }
@@ -220,6 +309,57 @@ export interface LiveComment {
   createdAt: number;
 }
 
+export interface LiveGuestRequest {
+  userId: string;
+  username: string;
+  fullName: string;
+  avatar: string;
+  wantsVideo: boolean;
+  createdAt: number;
+}
+
+export interface LiveActiveGuest {
+  userId: string;
+  username: string;
+  fullName: string;
+  avatar: string;
+  coverImage?: string;
+  muted: boolean;
+  cameraOff: boolean;
+  screenSharing?: boolean;
+  joinedAt: number;
+}
+
+export interface LiveBattleState {
+  id: string;
+  status: 'active' | 'finished';
+  hostId: string;
+  opponentId: string;
+  opponentName: string;
+  opponentUsername: string;
+  opponentAvatar: string;
+  opponentCoverImage?: string;
+  durationSec: number;
+  startedAt: number;
+  endsAt: number;
+  hostScore: number;
+  opponentScore: number;
+  winnerId?: string;
+}
+
+export interface LiveBattleInvite {
+  id: string;
+  streamId: string;
+  hostId: string;
+  hostName: string;
+  hostUsername: string;
+  hostAvatar: string;
+  targetUserId: string;
+  durationSec: number;
+  status: 'pending' | 'accepted' | 'declined';
+  createdAt: number;
+}
+
 export interface LiveStream {
   id: string;
   hostId: string;
@@ -227,8 +367,15 @@ export interface LiveStream {
   active: boolean;
   viewersCount: number;
   likesCount: number;
+  hostCameraOff?: boolean;
+  hostMuted?: boolean;
+  hostScreenSharing?: boolean;
+  hostCoverImage?: string;
   viewerIds?: Record<string, boolean>;
   comments?: Record<string, LiveComment>;
+  guestRequests?: Record<string, LiveGuestRequest>;
+  activeGuests?: Record<string, LiveActiveGuest>;
+  battle?: LiveBattleState | null;
   startedAt: number;
 }
 
@@ -242,6 +389,7 @@ export type NotificationType =
   | 'mention'
   | 'story_reaction'
   | 'story_question'
+  | 'report_result'
   | 'system';
 
 export interface PushNotificationItem {
@@ -256,6 +404,9 @@ export interface PushNotificationItem {
   body: string;
   targetId?: string;
   storyId?: string;
+  officialDecision?: 'accepted' | 'rejected';
+  offendingUsername?: string;
+  officialMessage?: string;
   read: boolean;
   createdAt: number;
 }

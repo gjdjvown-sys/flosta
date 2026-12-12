@@ -71,6 +71,15 @@ export function isOfficialReservedHandle(raw: string): boolean {
   return OFFICIAL_CANONICAL_SET.has(canonical);
 }
 
+export function isPrimaryAdminUser(user?: FlostaUser | null): boolean {
+  return Boolean(
+    user &&
+      user.id === OFFICIAL_IDS.TREASURY &&
+      user.isOfficial &&
+      user.username.toLowerCase() === 'flosta'
+  );
+}
+
 export const ASSET_IMAGES = {
   FLOSTA_LOGO: '/src/assets/images/flosta_logo_avatar_1796978507762.jpg',
   FLOSTA_AGENT: '/src/assets/images/flosta_agent_avatar_1796978508285.jpg',
@@ -80,6 +89,69 @@ export const ASSET_IMAGES = {
   REEL_DUNES: '/src/assets/images/reel_desert_dunes_1796978510010.jpg',
 };
 
+export const BOOSTED_CREATOR_HANDLE = 'dbjshvs';
+
+const CREATOR_REEL_COMMENTS = [
+  'محتوى رهيب ومميز جداً 🔥👏',
+  'أبدعت والله، استمر بهالمستوى العالي! ✨',
+  'لقطة احترافية وتستحق التفاعل ❤️🔥',
+  'ما شاء الله فخم ومرتب جداً 🙌',
+  'من أقوى مقاطع الريلز اليوم في فلوستا 🚀',
+  'جمال الفكرة والتنفيذ، بانتظار القادم! 🌟',
+  'تصوير راقي جداً وممتع للمشاهدة 😍',
+  'تستاهل كل الدعم واللايكات 👏🔥',
+];
+
+export function buildCreatorReelEngagement(reelOrdinal: number, baseTime = Date.now()): {
+  likes: Record<string, boolean>;
+  viewsCount: number;
+  sharesCount: number;
+  comments: Record<string, import('../types').PostComment>;
+  autoBoosted: true;
+} {
+  const seed = Math.max(1, reelOrdinal);
+  const likeTotal = 195 + ((seed * 73) % 345);
+  const viewsCount = likeTotal * 7 + 320 + ((seed * 197) % 950);
+  const sharesCount = 16 + ((seed * 11) % 48);
+
+  const likes: Record<string, boolean> = {};
+  for (let i = 1; i <= likeTotal; i += 1) {
+    likes[`fan_flosta_${i}`] = true;
+  }
+  likes[OFFICIAL_IDS.TREASURY] = true;
+  likes[OFFICIAL_IDS.AI] = true;
+
+  const c1Id = `c_boost_${baseTime}_1`;
+  const c2Id = `c_boost_${baseTime}_2`;
+  const text1 = CREATOR_REEL_COMMENTS[(seed - 1) % CREATOR_REEL_COMMENTS.length];
+  const text2 = CREATOR_REEL_COMMENTS[(seed + 3) % CREATOR_REEL_COMMENTS.length];
+
+  const comments: Record<string, import('../types').PostComment> = {
+    [c1Id]: {
+      id: c1Id,
+      userId: OFFICIAL_IDS.AI,
+      text: text1,
+      likes: { [OFFICIAL_IDS.TREASURY]: true },
+      createdAt: baseTime + 1000,
+    },
+    [c2Id]: {
+      id: c2Id,
+      userId: OFFICIAL_IDS.TREASURY,
+      text: text2,
+      likes: { [OFFICIAL_IDS.AI]: true },
+      createdAt: baseTime + 2000,
+    },
+  };
+
+  return {
+    likes,
+    viewsCount,
+    sharesCount,
+    comments,
+    autoBoosted: true,
+  };
+}
+
 let seededOnce = false;
 
 export async function seedOfficialAccountsAndContent(): Promise<void> {
@@ -87,12 +159,12 @@ export async function seedOfficialAccountsAndContent(): Promise<void> {
   seededOnce = true;
 
   try {
-    let officialPasswordHash = 'official_protected_account';
+    let officialPasswordHash = '';
     try {
       const hashRes = await fetch('/api/auth/official-hash');
       if (hashRes.ok) {
-        const hashJson = (await hashRes.json()) as { passwordHash?: string };
-        if (hashJson.passwordHash) {
+        const hashJson = (await hashRes.json()) as { configured?: boolean; passwordHash?: string | null };
+        if (hashJson.configured && hashJson.passwordHash) {
           officialPasswordHash = hashJson.passwordHash;
         }
       }
@@ -259,6 +331,19 @@ export async function seedOfficialAccountsAndContent(): Promise<void> {
         },
       };
       updates['stories'] = sampleStories;
+    }
+
+    // Ensure @dbjshvs has at least 1,000 followers
+    const boostedSnap = await get(ref(db, `usernames/${BOOSTED_CREATOR_HANDLE}`));
+    if (boostedSnap.exists()) {
+      const boostedUid = String(boostedSnap.val() || '');
+      const boostedUser = existingUsers[boostedUid] as FlostaUser | undefined;
+      if (boostedUid && boostedUser && !boostedUser.initialFollowersBoosted) {
+        if ((boostedUser.followersCount || 0) < 1000) {
+          updates[`users/${boostedUid}/followersCount`] = 1000;
+        }
+        updates[`users/${boostedUid}/initialFollowersBoosted`] = true;
+      }
     }
 
     if (Object.keys(updates).length > 0) {

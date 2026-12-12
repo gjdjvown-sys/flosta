@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { sanitizeMediaUrl } from '../lib/urlSafety';
 import { VerifiedBadge } from './Icons';
 
 interface AvatarProps {
@@ -32,15 +33,17 @@ export const Avatar: React.FC<AvatarProps> = ({
   const initial = (name || 'ف').trim().charAt(0).toUpperCase();
   const sizeClasses = SIZE_MAP[size];
 
+  const safeSrc = sanitizeMediaUrl(src);
+
   const inner = (
     <div
       className={`${sizeClasses} rounded-full overflow-hidden bg-zinc-900 border border-zinc-800 flex items-center justify-center shrink-0 select-none ${
         !hasStory ? className : ''
       }`}
     >
-      {src && !imgError ? (
+      {safeSrc && !imgError ? (
         <img
-          src={src}
+          src={safeSrc}
           alt={name}
           referrerPolicy="no-referrer"
           onError={() => setImgError(true)}
