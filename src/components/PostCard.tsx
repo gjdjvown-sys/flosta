@@ -1,4 +1,5 @@
 import React, { useRef, useState } from 'react';
+import { getCloudinaryVideoPosterUrl, optimizeCloudinaryVideoUrl } from '../lib/cloudinary';
 import { formatCompactNumber, isPrimaryAdminUser } from '../lib/firebase';
 import { sanitizeMediaUrl } from '../lib/urlSafety';
 import { FlostaUser, PostItem } from '../types';
@@ -59,7 +60,7 @@ export const PostCard: React.FC<PostCardProps> = ({
       (post.userId === currentUser.id || isPrimaryAdminUser(currentUser))
   );
 
-  const likesCount = Object.keys(post.likes || {}).length;
+  const likesCount = (post.baseLikesCount || 0) + Object.keys(post.likes || {}).length;
   const commentsCount = Object.keys(post.comments || {}).length;
   const viewsCount = Math.max(post.viewsCount || 0, Object.keys(post.viewedBy || {}).length);
   const isLiked = Boolean(post.likes?.[currentUser.id]);
@@ -206,9 +207,11 @@ export const PostCard: React.FC<PostCardProps> = ({
         {post.mediaType === 'video' ? (
           <>
             <video
-              src={sanitizeMediaUrl(post.mediaUrl)}
+              src={sanitizeMediaUrl(optimizeCloudinaryVideoUrl(post.mediaUrl))}
+              poster={sanitizeMediaUrl(getCloudinaryVideoPosterUrl(post.mediaUrl)) || undefined}
               controls
               playsInline
+              preload="metadata"
               onPlay={() => onRecordView?.(post)}
               className="w-full max-h-[560px] object-cover bg-black"
             />

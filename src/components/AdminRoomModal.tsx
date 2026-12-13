@@ -1,8 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { db, isPrimaryAdminUser, OFFICIAL_IDS, onValue, push, ref, update } from '../lib/firebase';
+import { db, isPrimaryAdminUser, OFFICIAL_IDS, onValue, push, ref, set, update } from '../lib/firebase';
 import { sanitizeMediaUrl } from '../lib/urlSafety';
 import { sendPushNotification } from '../services/notifications';
-import { FlostaUser, ReportItem, WithdrawalRequest } from '../types';
+import { FlostaUser, ReportItem, SupportTicket, WithdrawalRequest } from '../types';
 import { Avatar, UserNameBadge } from './Avatar';
 import { CloseIcon, VerifiedBadge } from './Icons';
 
@@ -19,9 +19,12 @@ export const AdminRoomModal: React.FC<AdminRoomModalProps> = ({
   onClose,
   onOpenProfile,
 }) => {
-  const [tab, setTab] = useState<'users' | 'reports' | 'withdrawals' | 'broadcast'>('reports');
+  const [tab, setTab] = useState<'users' | 'reports' | 'withdrawals' | 'support' | 'broadcast'>('reports');
   const [reports, setReports] = useState<ReportItem[]>([]);
   const [withdrawals, setWithdrawals] = useState<WithdrawalRequest[]>([]);
+  const [supportTickets, setSupportTickets] = useState<SupportTicket[]>([]);
+  const [adminReplyDrafts, setAdminReplyDrafts] = useState<Record<string, string>>({});
+  const [expandedTicketId, setExpandedTicketId] = useState<string | null>(null);
   const [userSearch, setUserSearch] = useState('');
   const [previewEvidenceUrl, setPreviewEvidenceUrl] = useState<string | null>(null);
   const [broadcastTitle, setBroadcastTitle] = useState('إعلان رسمي من إدارة فلوستا');
@@ -53,9 +56,23 @@ export const AdminRoomModal: React.FC<AdminRoomModalProps> = ({
       setWithdrawals(list);
     });
 
+    const unsubSupport = onValue(ref(db, 'supportTickets'), (snap) => {
+      const val = (snap.val() || {}) as Record<string, SupportTicket>;
+      const list = Object.values(val).sort((a, b) => {
+        const rank = (s: SupportTicket['status']) =>
+          s === 'needs_admin' ? 0 : s === 'open' ? 1 : s === 'ai_answered' ? 2 : 3;
+        const rA = rank(a.status);
+        const rB = rank(b.status);
+        if (rA !== rB) return rA - rB;
+        return (b.updatedAt || b.createdAt) - (a.updatedAt || a.createdAt);
+      });
+      setSupportTickets(list);
+    });
+
     return () => {
       unsubReports();
       unsubWithdrawals();
+      unsubSupport();
     };
   }, [isAuthorizedAdmin]);
 
@@ -74,6 +91,7 @@ export const AdminRoomModal: React.FC<AdminRoomModalProps> = ({
 
   const pendingReportsCount = reports.filter((r) => (r.status || 'pending') === 'pending').length;
   const pendingWithdrawalsCount = withdrawals.filter((w) => w.status === 'pending').length;
+  const openSupportCount = supportTickets.filter((t) => t.status !== 'resolved').length;
 
   if (!isAuthorizedAdmin) {
     return null;
@@ -255,6 +273,59 @@ export const AdminRoomModal: React.FC<AdminRoomModalProps> = ({
     }
   };
 
+  const handleAdminReplyTicket = async (ticket: SupportTicket) => {
+    const replyText = (adminReplyDrafts[ticket.id] || '').trim();
+    if (!replyText) return;
+    setBusyId(ticket.id);
+    setFeedback('');
+    try {
+      const msgRef = push(ref(db, `supportTickets/${ticket.id}/messages`));
+      await set(msgRef, {
+        id: msgRef.key || String(Date.now()),
+        senderRole: 'admin',
+        senderName: 'إدارة فلوستا (@flosta)',
+        text: replyText,
+        createdAt: Date.now(),
+      });
+      await update(ref(db, `supportTickets/${ticket.id}`), {
+        updatedAt: Date.now(),
+      });
+      setAdminReplyDrafts((prev) => ({ ...prev, [ticket.id]: '' }));
+
+      await sendPushNotification({
+        recipientId: ticket.userId,
+        sender: currentUser,
+        type: 'system',
+        title: 'رد رسمي من إدارة فلوستا على تذكرة الدعم',
+        body: replyText.slice(0, 120),
+        targetId: ticket.id,
+      });
+
+      setFeedback(`تم إرسال رد الإدارة إلى @${ticket.username} بنجاح.`);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleResolveTicket = async (ticket: SupportTicket) => {
+    setBusyId(ticket.id);
+    setFeedback('');
+    try {
+      const nextStatus = ticket.status === 'resolved' ? 'needs_admin' : 'resolved';
+      await update(ref(db, `supportTickets/${ticket.id}`), {
+        status: nextStatus,
+        updatedAt: Date.now(),
+      });
+      setFeedback(
+        nextStatus === 'resolved'
+          ? `تم إغلاق تذكرة @${ticket.username} كمكتملة.`
+          : `تمت إعادة فتح تذكرة @${ticket.username}.`
+      );
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   return (
     <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-2 sm:p-4">
       <div className="w-full max-w-2xl h-[90vh] bg-zinc-950 border border-zinc-800 rounded-2xl flex flex-col overflow-hidden">
@@ -280,21 +351,22 @@ export const AdminRoomModal: React.FC<AdminRoomModalProps> = ({
         </div>
 
         {/* Navigation Tabs */}
-        <div className="p-2.5 border-b border-zinc-900 grid grid-cols-4 gap-1 bg-zinc-950">
+        <div className="p-2.5 border-b border-zinc-900 grid grid-cols-5 gap-1 bg-zinc-950">
           {[
             { id: 'reports', label: `البلاغات (${pendingReportsCount})` },
-            { id: 'users', label: `المستخدمون (${usersList.length})` },
+            { id: 'users', label: `الأعضاء (${usersList.length})` },
             { id: 'withdrawals', label: `السحب (${pendingWithdrawalsCount})` },
+            { id: 'support', label: `الدعم (${openSupportCount})` },
             { id: 'broadcast', label: 'إشعار عام' },
           ].map((t) => (
             <button
               key={t.id}
               type="button"
               onClick={() => {
-                setTab(t.id as 'users' | 'reports' | 'withdrawals' | 'broadcast');
+                setTab(t.id as 'users' | 'reports' | 'withdrawals' | 'support' | 'broadcast');
                 setFeedback('');
               }}
-              className={`py-2 px-1.5 rounded-xl text-[11px] sm:text-xs font-bold transition-colors ${
+              className={`py-2 px-1 rounded-xl text-[10px] sm:text-xs font-bold transition-colors truncate ${
                 tab === t.id
                   ? 'bg-[#0095F6] text-white'
                   : 'bg-zinc-900 text-zinc-400 hover:text-white'
@@ -537,6 +609,142 @@ export const AdminRoomModal: React.FC<AdminRoomModalProps> = ({
                     )}
                   </div>
                 ))
+              )}
+            </div>
+          )}
+
+          {tab === 'support' && (
+            <div className="space-y-3">
+              {supportTickets.length === 0 ? (
+                <p className="text-center text-xs text-zinc-500 py-14">
+                  لا توجد تذاكر دعم فني مسجلة حالياً
+                </p>
+              ) : (
+                supportTickets.map((ticket) => {
+                  const ticketMessages = Object.values(ticket.messages || {}).sort(
+                    (a, b) => a.createdAt - b.createdAt
+                  );
+                  const isExpanded = expandedTicketId === ticket.id;
+
+                  return (
+                    <div
+                      key={ticket.id}
+                      className="p-4 rounded-2xl bg-zinc-900/75 border border-zinc-800 space-y-3"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <Avatar src={ticket.avatar} name={ticket.fullName} size="sm" />
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="text-xs font-bold text-white truncate">
+                                {ticket.fullName}
+                              </span>
+                              <span className="text-[11px] text-sky-400" dir="ltr">
+                                @{ticket.username}
+                              </span>
+                              <span
+                                className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                  ticket.status === 'resolved'
+                                    ? 'bg-emerald-500/15 text-emerald-400'
+                                    : ticket.status === 'needs_admin'
+                                    ? 'bg-amber-500/20 text-amber-300'
+                                    : 'bg-sky-500/15 text-sky-300'
+                                }`}
+                              >
+                                {ticket.status === 'resolved'
+                                  ? 'مكتملة ✓'
+                                  : ticket.status === 'needs_admin'
+                                  ? 'تحتاج مراجعة @flosta'
+                                  : 'أجابها الذكاء الاصطناعي'}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-zinc-400 truncate mt-0.5">
+                              الموضوع: {ticket.subject}
+                            </p>
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedTicketId((cur) => (cur === ticket.id ? null : ticket.id))
+                          }
+                          className="px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-[11px] font-semibold text-zinc-200 shrink-0"
+                        >
+                          {isExpanded ? 'إخفاء التفاصيل' : `مراجعة المحادثة (${ticketMessages.length})`}
+                        </button>
+                      </div>
+
+                      <div className="p-2.5 rounded-xl bg-black/45 border border-zinc-800 text-xs text-zinc-200 leading-relaxed">
+                        <span className="text-sky-400 font-bold">ملخص الذكاء الاصطناعي: </span>
+                        {ticket.aiSummary}
+                      </div>
+
+                      {isExpanded && (
+                        <div className="space-y-2.5 pt-1">
+                          <div className="max-h-60 overflow-y-auto space-y-2 p-2.5 rounded-xl bg-black/60 border border-zinc-900">
+                            {ticketMessages.map((m) => (
+                              <div
+                                key={m.id}
+                                className={`p-2.5 rounded-xl text-xs leading-relaxed ${
+                                  m.senderRole === 'user'
+                                    ? 'bg-zinc-900 border border-zinc-800 text-white'
+                                    : m.senderRole === 'admin'
+                                    ? 'bg-emerald-950/70 border border-emerald-500/35 text-emerald-50'
+                                    : 'bg-sky-950/50 border border-sky-500/25 text-sky-50'
+                                }`}
+                              >
+                                <div className="flex items-center justify-between gap-2 mb-1">
+                                  <span className="text-[10px] font-bold text-zinc-300">
+                                    {m.senderName}
+                                  </span>
+                                  <span className="text-[10px] text-zinc-500 font-mono-num">
+                                    {new Date(m.createdAt).toLocaleTimeString('ar-EG', {
+                                      hour: '2-digit',
+                                      minute: '2-digit',
+                                    })}
+                                  </span>
+                                </div>
+                                <p className="whitespace-pre-wrap break-words emoji-native">{m.text}</p>
+                              </div>
+                            ))}
+                          </div>
+
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="text"
+                              value={adminReplyDrafts[ticket.id] || ''}
+                              onChange={(e) =>
+                                setAdminReplyDrafts((prev) => ({
+                                  ...prev,
+                                  [ticket.id]: e.target.value,
+                                }))
+                              }
+                              placeholder="أضف رد الإدارة الرسمي للمستخدم..."
+                              className="flex-1 h-10 px-3 rounded-xl bg-zinc-950 border border-zinc-800 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-sky-500"
+                            />
+                            <button
+                              type="button"
+                              disabled={busyId === ticket.id || !(adminReplyDrafts[ticket.id] || '').trim()}
+                              onClick={() => handleAdminReplyTicket(ticket)}
+                              className="px-3.5 h-10 rounded-xl bg-[#0095F6] hover:bg-[#1877F2] disabled:opacity-50 text-white text-xs font-bold shrink-0"
+                            >
+                              إرسال الرد
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busyId === ticket.id}
+                              onClick={() => handleResolveTicket(ticket)}
+                              className="px-3 h-10 rounded-xl bg-emerald-600/85 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold shrink-0"
+                            >
+                              {ticket.status === 'resolved' ? 'إعادة فتح' : 'تم الحل ✓'}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
               )}
             </div>
           )}

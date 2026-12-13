@@ -1,7 +1,13 @@
 import React, { useMemo, useState } from 'react';
-import { uploadToCloudinary } from '../lib/cloudinary';
+import { useBackHandler } from '../lib/backStack';
+import {
+  getCloudinaryVideoPosterUrl,
+  optimizeCloudinaryVideoUrl,
+  uploadToCloudinary,
+} from '../lib/cloudinary';
 import {
   db,
+  encodeUsernameKey,
   formatCompactNumber,
   get,
   isOfficialReservedHandle,
@@ -23,6 +29,7 @@ import {
   LiveRadioIcon,
   MenuLinesIcon,
   MoreDotsIcon,
+  SparkIcon,
   VerifiedBadge,
   WalletIcon,
 } from './Icons';
@@ -41,6 +48,7 @@ interface ProfileViewProps {
   onOpenChat: (userId: string) => void;
   onOpenWallet: () => void;
   onOpenAdminRoom?: () => void;
+  onOpenSupport?: () => void;
   onStartLive: () => void;
   onSwitchAccount: (userId: string) => Promise<void>;
   onOpenAddAccount: () => void;
@@ -62,6 +70,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   onOpenChat,
   onOpenWallet,
   onOpenAdminRoom,
+  onOpenSupport,
   onStartLive,
   onSwitchAccount,
   onOpenAddAccount,
@@ -88,6 +97,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [followListKind, setFollowListKind] = useState<'followers' | 'following' | null>(null);
   const [followSearch, setFollowSearch] = useState('');
+
+  useBackHandler(switcherOpen, () => setSwitcherOpen(false));
+  useBackHandler(menuOpen, () => setMenuOpen(false));
+  useBackHandler(editOpen, () => setEditOpen(false));
+  useBackHandler(blockedListOpen, () => setBlockedListOpen(false));
+  useBackHandler(otherOptionsOpen, () => setOtherOptionsOpen(false));
+  useBackHandler(Boolean(followListKind), () => setFollowListKind(null));
 
   // Edit Profile form
   const [fullName, setFullName] = useState(currentUser.fullName);
@@ -186,7 +202,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     setSaving(true);
     try {
       if (effectiveUsername !== currentUser.username) {
-        const snap = await get(ref(db, `usernames/${effectiveUsername}`));
+        const encodedNewUsername = encodeUsernameKey(effectiveUsername);
+        const snap = await get(ref(db, `usernames/${encodedNewUsername}`));
         if (snap.exists() && snap.val() !== currentUser.id) {
           setEditError('اسم المستخدم محجوز لحساب آخر، اختر اسماً فريداً.');
           setSaving(false);
@@ -194,19 +211,19 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         }
         const allNamesSnap = await get(ref(db, 'usernames'));
         const allNames = (allNamesSnap.val() || {}) as Record<string, string>;
-        const canonicalNew = effectiveUsername.replace(/[._]/g, '');
+        const canonicalNew = effectiveUsername.replace(/[._,]/g, '');
         const hasLookalike = Object.entries(allNames).some(
           ([existingName, ownerId]) =>
             ownerId !== currentUser.id &&
-            existingName.toLowerCase().replace(/[._]/g, '') === canonicalNew
+            existingName.toLowerCase().replace(/[._,]/g, '') === canonicalNew
         );
         if (hasLookalike) {
           setEditError('اسم المستخدم مشابه جداً لحساب آخر، يرجى اختيار اسم مختلف تماماً.');
           setSaving(false);
           return;
         }
-        await remove(ref(db, `usernames/${currentUser.username}`));
-        await set(ref(db, `usernames/${effectiveUsername}`), currentUser.id);
+        await remove(ref(db, `usernames/${encodeUsernameKey(currentUser.username)}`));
+        await set(ref(db, `usernames/${encodedNewUsername}`), currentUser.id);
       }
 
       if (cleanEmail && cleanEmail !== (currentUser.email || '')) {
@@ -275,11 +292,35 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       {/* Top Bar of Profile */}
       <div className="flex items-center justify-between mb-5">
         <div className="flex items-center gap-2 min-w-0">
-          <UserNameBadge
-            name={`@${profileUser.username}`}
-            verified={profileUser.verified}
-            className="text-base sm:text-lg font-display font-bold text-white"
-          />
+          {isOwnProfile ? (
+            <button
+              type="button"
+              onClick={() => setSwitcherOpen(true)}
+              className="flex items-center gap-1.5 px-2 py-1 -mr-2 rounded-xl hover:bg-zinc-900 transition-colors cursor-pointer"
+              title="التبديل السريع بين الحسابات"
+            >
+              <UserNameBadge
+                name={`@${profileUser.username}`}
+                verified={profileUser.verified}
+                className="text-base sm:text-lg font-display font-bold text-white"
+              />
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.4"
+                className="w-4 h-4 text-zinc-300 shrink-0"
+              >
+                <path strokeLinecap="round" strokeLinejoin="round" d="M6 9l6 6 6-6" />
+              </svg>
+            </button>
+          ) : (
+            <UserNameBadge
+              name={`@${profileUser.username}`}
+              verified={profileUser.verified}
+              className="text-base sm:text-lg font-display font-bold text-white"
+            />
+          )}
         </div>
 
         {isOwnProfile ? (
@@ -404,13 +445,15 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               >
                 {isFollowing ? 'تتابعه' : 'متابعة'}
               </button>
-              <button
-                type="button"
-                onClick={() => onOpenChat(profileUser.id)}
-                className="flex-1 h-10 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs font-semibold text-white transition-colors"
-              >
-                مراسلة
-              </button>
+              {!profileUser.isVirtualFan && (
+                <button
+                  type="button"
+                  onClick={() => onOpenChat(profileUser.id)}
+                  className="flex-1 h-10 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs font-semibold text-white transition-colors"
+                >
+                  مراسلة
+                </button>
+              )}
             </>
           )}
         </div>
@@ -471,48 +514,73 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             : 'لا توجد منشورات بعد'}
         </div>
       ) : (
-        <div className="grid grid-cols-3 gap-1">
+        <div className={`grid grid-cols-3 ${tab === 'reels' ? 'gap-1.5' : 'gap-1'}`}>
           {displayedItems.map((item) => {
             const itemViewsCount = Math.max(
               item.viewsCount || 0,
               Object.keys(item.viewedBy || {}).length
             );
+            const isReelCard = tab === 'reels' || item.type === 'reel';
             const showViewOverlay = item.mediaType === 'video' || item.type === 'reel';
             return (
               <button
                 key={item.id}
                 type="button"
                 onClick={() => onOpenPostDetail(item)}
-                className="aspect-square bg-zinc-950 overflow-hidden relative group"
+                className={
+                  tab === 'reels'
+                    ? 'bg-zinc-950 border border-zinc-900 rounded-lg overflow-hidden flex flex-col group'
+                    : 'aspect-square bg-zinc-950 overflow-hidden relative group'
+                }
               >
-                {item.mediaType === 'video' ? (
-                  <>
-                    <video
+                <div
+                  className={
+                    tab === 'reels'
+                      ? 'relative w-full aspect-[9/14] bg-zinc-950 overflow-hidden'
+                      : 'relative w-full h-full overflow-hidden'
+                  }
+                >
+                  {item.mediaType === 'video' ? (
+                    <>
+                      <video
+                        src={sanitizeMediaUrl(optimizeCloudinaryVideoUrl(item.mediaUrl))}
+                        poster={sanitizeMediaUrl(getCloudinaryVideoPosterUrl(item.mediaUrl)) || undefined}
+                        preload="metadata"
+                        muted
+                        playsInline
+                        className="w-full h-full object-cover"
+                      />
+                      <span className="absolute top-2 left-2 w-6 h-6 rounded-full bg-black/60 backdrop-blur-sm border border-white/20 flex items-center justify-center text-white">
+                        <svg viewBox="0 0 24 24" fill="currentColor" className="w-3 h-3">
+                          <path d="M8 5v14l11-7z" />
+                        </svg>
+                      </span>
+                    </>
+                  ) : (
+                    <img
                       src={sanitizeMediaUrl(item.mediaUrl)}
-                      preload="metadata"
-                      muted
-                      playsInline
-                      className="w-full h-full object-cover"
+                      alt={item.caption}
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
                     />
-                    <span className="absolute top-2 left-2 w-6 h-6 rounded-full bg-black/60 backdrop-blur-sm border border-white/20 flex items-center justify-center text-white">
-                      <svg viewBox="0 0 24 24" fill="currentColor" className="w-3 h-3">
-                        <path d="M8 5v14l11-7z" />
-                      </svg>
-                    </span>
-                  </>
-                ) : (
-                  <img
-                    src={sanitizeMediaUrl(item.mediaUrl)}
-                    alt={item.caption}
-                    referrerPolicy="no-referrer"
-                    className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
-                  />
-                )}
+                  )}
 
-                {showViewOverlay && (
-                  <div className="absolute inset-x-0 bottom-0 px-2 py-1.5 bg-gradient-to-t from-black/80 via-black/40 to-transparent flex items-center gap-1 text-[11px] font-bold text-white">
-                    <EyeIcon className="w-3.5 h-3.5 text-white/90 shrink-0" />
-                    <span className="font-mono-num">{formatCompactNumber(itemViewsCount)}</span>
+                  {tab !== 'reels' && showViewOverlay && (
+                    <div className="absolute inset-x-0 bottom-0 px-2 py-1.5 bg-gradient-to-t from-black/85 via-black/45 to-transparent flex items-center gap-1 text-[11px] font-bold text-white">
+                      <EyeIcon className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                      <span className="font-mono-num">{formatCompactNumber(itemViewsCount)}</span>
+                      <span className="text-[10px] font-medium text-zinc-200">مشاهدة</span>
+                    </div>
+                  )}
+                </div>
+
+                {tab === 'reels' && isReelCard && (
+                  <div className="w-full px-1.5 py-1.5 bg-zinc-950 border-t border-zinc-900 flex items-center justify-center gap-1 text-[11px]">
+                    <EyeIcon className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                    <span className="font-mono-num font-bold text-white">
+                      {formatCompactNumber(itemViewsCount)}
+                    </span>
+                    <span className="text-zinc-400 font-medium">مشاهدة</span>
                   </div>
                 )}
               </button>
@@ -570,6 +638,20 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               <span>المحفظة والأرباح</span>
               <WalletIcon className="w-5 h-5 text-zinc-400" />
             </button>
+
+            {onOpenSupport && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  onOpenSupport();
+                }}
+                className="w-full flex items-center justify-between px-4 py-3.5 rounded-xl hover:bg-zinc-900 text-sm font-medium text-white transition-colors"
+              >
+                <span>فريق الدعم الفني الذكي</span>
+                <SparkIcon className="w-5 h-5 text-sky-400" />
+              </button>
+            )}
 
             <button
               type="button"
@@ -830,7 +912,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               }}
               className="w-full h-11 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs font-semibold text-[#0095F6] transition-colors"
             >
-              إضافة حساب جديد أو تسجيل الدخول لحساب آخر
+              + إضافة حساب
             </button>
           </div>
         </div>

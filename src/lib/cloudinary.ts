@@ -76,6 +76,56 @@ export function applyCloudinaryVideoTrim(
 }
 
 /**
+ * Normalizes Cloudinary video URLs with /upload/f_mp4,q_auto/ for universal Android WebView playback.
+ */
+export function optimizeCloudinaryVideoUrl(url: string): string {
+  if (!url || typeof url !== 'string') return url;
+  if (!url.includes('res.cloudinary.com') || !url.includes('/video/upload/')) return url;
+  if (url.includes('/video/upload/f_mp4,q_auto')) return url;
+
+  const marker = '/video/upload/';
+  const idx = url.indexOf(marker);
+  if (idx === -1) return url;
+  const prefix = url.slice(0, idx + marker.length);
+  const rest = url.slice(idx + marker.length);
+  if (/^(so_|eo_|f_|q_|w_|h_|c_)/.test(rest)) {
+    const slashIdx = rest.indexOf('/');
+    if (slashIdx !== -1) {
+      const existingTransforms = rest.slice(0, slashIdx);
+      const tail = rest.slice(slashIdx + 1);
+      if (existingTransforms.includes('f_mp4')) return url;
+      return `${prefix}f_mp4,q_auto,${existingTransforms}/${tail}`;
+    }
+  }
+  return `${prefix}f_mp4,q_auto/${rest}`;
+}
+
+/**
+ * Derives a fast JPEG first-frame poster URL for Cloudinary videos so Android WebView
+ * never flashes a gray native play icon while buffering.
+ */
+export function getCloudinaryVideoPosterUrl(url: string): string {
+  if (!url || typeof url !== 'string') return '';
+  if (!url.includes('res.cloudinary.com') || !url.includes('/video/upload/')) return '';
+  const marker = '/video/upload/';
+  const idx = url.indexOf(marker);
+  if (idx === -1) return '';
+  const prefix = url.slice(0, idx + marker.length);
+  let rest = url.slice(idx + marker.length);
+  // Strip any existing transform segment if present
+  if (/^(so_|eo_|f_|q_|w_|h_|c_)/.test(rest)) {
+    const slashIdx = rest.indexOf('/');
+    if (slashIdx !== -1) {
+      rest = rest.slice(slashIdx + 1);
+    }
+  }
+  const cleanWithoutQuery = rest.split('?')[0];
+  const jpgRest = cleanWithoutQuery.replace(/\.[a-zA-Z0-9]+$/, '.jpg');
+  const finalRest = jpgRest.endsWith('.jpg') ? jpgRest : `${jpgRest}.jpg`;
+  return `${prefix}so_0,f_jpg,q_auto/${finalRest}`;
+}
+
+/**
  * Trims a video file client-side to [startSec, endSec] (max 30s) when supported by browser MediaRecorder.
  * Returns a trimmed Blob ready to upload directly to Cloudinary.
  */

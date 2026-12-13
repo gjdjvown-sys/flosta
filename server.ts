@@ -5,11 +5,16 @@ import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import dotenv from 'dotenv';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
+import {
+  generateBuiltInFlostaAiReply,
+  generateBuiltInSupportReply,
+  pickBuiltInArtSpec,
+} from './src/lib/smartFlostaResponder.ts';
 
 dotenv.config();
 
 const app = express();
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const FIREBASE_DB_URL = (
   process.env.FIREBASE_DATABASE_URL || 'https://laqta-1e281-default-rtdb.firebaseio.com'
 ).replace(/\/+$/, '');
@@ -50,10 +55,23 @@ const OFFICIAL_CANONICAL_HANDLES = new Set(['flosta', 'flostaagent', 'flostaai']
 const HASH_FORMAT_RE = /^[0-9a-f]{32}:[0-9a-f]{128}$/i;
 const SAFE_USER_ID_RE = /^[a-zA-Z0-9_-]{3,80}$/;
 
-const SESSION_SECRET =
+let activeSessionSecret =
   process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16
     ? process.env.SESSION_SECRET
     : crypto.randomBytes(32).toString('hex');
+
+async function ensurePersistentSessionSecret(): Promise<void> {
+  if (process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16) {
+    activeSessionSecret = process.env.SESSION_SECRET;
+    return;
+  }
+  const existing = await fetchRtdbJson<string>('systemConfig/sessionSigningKey');
+  if (typeof existing === 'string' && existing.length >= 32) {
+    activeSessionSecret = existing;
+    return;
+  }
+  await putRtdbJson('systemConfig/sessionSigningKey', activeSessionSecret);
+}
 
 let cachedClaimedOfficialHash: string | null = null;
 
@@ -104,16 +122,18 @@ interface SessionPayload {
   exp: number;
 }
 
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
 function signSessionToken(uid: string, isOfficial: boolean): string {
   const now = Date.now();
   const payload: SessionPayload = {
     uid,
     isOfficial,
     iat: now,
-    exp: now + 24 * 60 * 60 * 1000,
+    exp: now + SESSION_TTL_MS,
   };
   const encoded = Buffer.from(JSON.stringify(payload)).toString('base64url');
-  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(encoded).digest('base64url');
+  const sig = crypto.createHmac('sha256', activeSessionSecret).update(encoded).digest('base64url');
   return `${encoded}.${sig}`;
 }
 
@@ -123,7 +143,7 @@ function verifySessionToken(token: string): SessionPayload | null {
   if (parts.length !== 2) return null;
   const [encoded, sig] = parts;
   if (!encoded || !sig) return null;
-  const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(encoded).digest('base64url');
+  const expectedSig = crypto.createHmac('sha256', activeSessionSecret).update(encoded).digest('base64url');
   const sigBuf = Buffer.from(sig);
   const expectedBuf = Buffer.from(expectedSig);
   if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
@@ -184,6 +204,36 @@ function requireAuth(req: AuthenticatedRequest, res: express.Response, next: exp
     return;
   }
   req.authSession = session;
+  next();
+}
+
+async function resolveChatActor(
+  req: AuthenticatedRequest,
+  res: express.Response,
+  next: express.NextFunction
+) {
+  const authHeader = req.headers.authorization || '';
+  const match = /^Bearer\s+(.+)$/i.exec(authHeader);
+  if (match) {
+    const session = verifySessionToken(match[1].trim());
+    if (session) {
+      req.authSession = session;
+    }
+  }
+
+  const rawBodyUid = typeof req.body?.userId === 'string' ? req.body.userId.trim() : '';
+  const actorUid = req.authSession?.uid || (SAFE_USER_ID_RE.test(rawBodyUid) ? rawBodyUid : '');
+
+  if (actorUid && !OFFICIAL_USER_IDS.has(actorUid) && SAFE_USER_ID_RE.test(actorUid)) {
+    const remoteUser = await fetchRtdbJson<{ isBanned?: boolean }>(
+      `users/${encodeURIComponent(actorUid)}`
+    );
+    if (remoteUser?.isBanned) {
+      res.status(403).json({ error: 'تم حظر هذا الحساب لمخالفة قواعد وشروط فلوستا.' });
+      return;
+    }
+  }
+
   next();
 }
 
@@ -382,6 +432,29 @@ app.post('/api/auth/verify', authLimiter, async (req, res) => {
   });
 });
 
+app.post('/api/auth/refresh', authLimiter, async (req, res) => {
+  const authHeader = req.headers.authorization || '';
+  const match = /^Bearer\s+(.+)$/i.exec(authHeader);
+  const rawToken = match?.[1]?.trim() || (typeof req.body?.sessionToken === 'string' ? req.body.sessionToken.trim() : '');
+  const session = rawToken ? verifySessionToken(rawToken) : null;
+  if (!session) {
+    res.status(401).json({ valid: false });
+    return;
+  }
+  if (!session.isOfficial && SAFE_USER_ID_RE.test(session.uid)) {
+    const remoteUser = await fetchRtdbJson<{ isBanned?: boolean }>(`users/${encodeURIComponent(session.uid)}`);
+    if (remoteUser?.isBanned) {
+      res.status(403).json({ valid: false, error: 'الحساب محظور.' });
+      return;
+    }
+  }
+  res.json({
+    valid: true,
+    uid: session.uid,
+    sessionToken: signSessionToken(session.uid, session.isOfficial),
+  });
+});
+
 function buildArtisticSvg(spec: {
   bgTop: string;
   bgBottom: string;
@@ -569,32 +642,55 @@ async function generateWithFallback(
 const EXPLICIT_IMAGE_REGEX =
   /(ارسم\s+لي|صمم\s+لي|اصنع\s+لي|انشئ\s+لي|أنشئ\s+لي|سوي\s+لي|اعمل\s+لي|ارسم\s+صورة|ارسم\s+صوره|صمم\s+صورة|صمم\s+صوره|صمم\s+شعار|ارسم\s+لوحة|ارسم\s+لوحه|draw\s+me|design\s+me|design\s+a\s+logo|generate\s+image|create\s+image)/i;
 
-app.post('/api/flosta-ai/chat', requireAuth, aiLimiter, async (req: AuthenticatedRequest, res) => {
+app.post('/api/flosta-ai/chat', aiLimiter, resolveChatActor, async (req: AuthenticatedRequest, res) => {
+  const { message, history = [], userName = 'صديقي', forceImage = false } = req.body ?? {};
+  if (typeof message !== 'string' || !message.trim()) {
+    res.status(400).json({ error: 'الرسالة مطلوبة' });
+    return;
+  }
+  const cleanMessage = message.trim().slice(0, 2000);
+  const cleanUserName =
+    (typeof userName === 'string' ? userName : 'صديقي')
+      .replace(/[\r\n"'`<>\\]/g, ' ')
+      .trim()
+      .slice(0, 50) || 'صديقي';
+  const wantsImage = Boolean(forceImage) || EXPLICIT_IMAGE_REGEX.test(cleanMessage);
+
+  const sendBuiltInAiFallback = () => {
+    if (wantsImage) {
+      const art = pickBuiltInArtSpec(cleanMessage);
+      const svgString = buildArtisticSvg(art.spec);
+      res.json({
+        reply: art.reply,
+        imageSvg: svgString,
+        source: 'built-in',
+      });
+      return;
+    }
+    const builtIn = generateBuiltInFlostaAiReply({
+      message: cleanMessage,
+      userName: cleanUserName,
+    });
+    if (builtIn.needsImage && builtIn.artSpec) {
+      res.json({
+        reply: builtIn.reply,
+        imageSvg: buildArtisticSvg(builtIn.artSpec),
+        source: 'built-in',
+      });
+      return;
+    }
+    res.json({
+      reply: builtIn.reply,
+      source: 'built-in',
+    });
+  };
+
   try {
-    const { message, history = [], userName = 'صديقي', forceImage = false } = req.body ?? {};
-    if (typeof message !== 'string' || !message.trim()) {
-      res.status(400).json({ error: 'الرسالة مطلوبة' });
-      return;
-    }
-    const cleanMessage = message.trim();
-    if (cleanMessage.length > 2000) {
-      res.status(400).json({ error: 'الرسالة طويلة جداً (الحد الأقصى 2000 حرف).' });
-      return;
-    }
-
-    const cleanUserName =
-      (typeof userName === 'string' ? userName : 'صديقي')
-        .replace(/[\r\n"'`<>\\]/g, ' ')
-        .trim()
-        .slice(0, 50) || 'صديقي';
-
     const ai = getAiClient();
     if (!ai) {
-      res.status(503).json({ error: 'خدمة Flosta AI غير مفعلة حالياً لعدم توفر مفتاح الخدمة.' });
+      sendBuiltInAiFallback();
       return;
     }
-
-    const wantsImage = Boolean(forceImage) || EXPLICIT_IMAGE_REGEX.test(cleanMessage);
 
     const historyTurns: ChatTurn[] = Array.isArray(history)
       ? history
@@ -673,30 +769,165 @@ app.post('/api/flosta-ai/chat', requireAuth, aiLimiter, async (req: Authenticate
     const response = await generateWithFallback(ai, {
       contents: conversationContents,
       systemInstruction:
-        `أنت Flosta AI (@flosta_ai)، المساعد الذكي الودود داخل تطبيق التواصل الاجتماعي "فلوستا - Flosta". تتحدث مع المستخدم "${cleanUserName}" باللغة العربية الطبيعية السلسة وبأسلوب دافئ، ذكي، ومباشر. ساعده في الإجابة عن أسئلته، الدردشة اليومية، أفكار الريلز والمنشورات، وكتابة النصوص الجذابة. اجعل ردودك طبيعية وواضحة ومختصرة (عادة من 2 إلى 4 جمل إلا إذا طلب تفاصيل أكثر). لا تكتب أي أكواد برمجية أو وسوم HTML نهائياً.`,
+        `أنت Flosta AI (@flosta_ai)، المساعد الذكي الودود داخل تطبيق التواصل الاجتماعي "فلوستا - Flosta". تتحدث مع المستخدم "${cleanUserName}" باللغة العربية الطبيعية السلسة وبأسلوب دافئ، ذكي، ومباشر. ساعده في الإجابة عن أسئلته، الدردشة اليومية، أفكار الريلز والمنشورات، الأرباح عبر شام كاش (50,000 نقطة = $0.50)، وكتابة النصوص الجذابة. اجعل ردودك طبيعية وواضحة ومختصرة (عادة من 2 إلى 4 جمل إلا إذا طلب تفاصيل أكثر). لا تكتب أي أكواد برمجية أو وسوم HTML نهائياً.`,
     });
 
     res.json({
-      reply: (response.text ?? '').trim() || 'أهلاً بك في فلوستا! كيف أقدر أساعدك اليوم؟',
+      reply: (response.text ?? '').trim() || generateBuiltInFlostaAiReply({ message: cleanMessage, userName: cleanUserName }).reply,
     });
   } catch (err) {
     const e = err as { status?: number; code?: number; message?: string };
-    const status = Number(e?.status || e?.code || 500);
-    console.error('Flosta AI error:', status, e?.message || err);
+    console.warn('Flosta AI fallback activated:', e?.status || e?.code || 500, e?.message || err);
+    sendBuiltInAiFallback();
+  }
+});
 
-    if (status === 400 || status === 401 || status === 403) {
-      res.status(403).json({
-        error: 'مفتاح الذكاء الاصطناعي غير صالح أو غير مفعّل في الإعدادات (Settings > Secrets).',
-      });
+app.post('/api/support/chat', aiLimiter, resolveChatActor, async (req: AuthenticatedRequest, res) => {
+  const { message, history = [], userName = 'مستخدم فلوستا', username = 'user' } = req.body ?? {};
+  if (typeof message !== 'string' || !message.trim()) {
+    res.status(400).json({ error: 'يرجى كتابة المشكلة أو الاستفسار أولاً.' });
+    return;
+  }
+  const cleanMessage = message.trim().slice(0, 2000);
+  const cleanUserName =
+    (typeof userName === 'string' ? userName : 'مستخدم فلوستا')
+      .replace(/[\r\n"'`<>\\]/g, ' ')
+      .trim()
+      .slice(0, 50) || 'مستخدم فلوستا';
+  const cleanHandle =
+    (typeof username === 'string' ? username : 'user')
+      .replace(/[^a-zA-Z0-9._]/g, '')
+      .slice(0, 40) || 'user';
+
+  const sendBuiltInSupportFallback = () => {
+    const builtIn = generateBuiltInSupportReply({
+      message: cleanMessage,
+      userName: cleanUserName,
+      username: cleanHandle,
+    });
+    res.json({
+      ...builtIn,
+      source: 'built-in',
+    });
+  };
+
+  try {
+    const ai = getAiClient();
+    if (!ai) {
+      sendBuiltInSupportFallback();
       return;
     }
-    if (status === 503 || status === 429 || status === 504) {
-      res.status(503).json({
-        error: 'خادم الذكاء الاصطناعي يشهد ضغطاً مؤقتاً الآن، أعد إرسال رسالتك بعد ثوانٍ قليلة.',
-      });
+
+    const historyTurns: ChatTurn[] = Array.isArray(history)
+      ? history
+          .slice(-10)
+          .filter((h: { text?: string }) => typeof h?.text === 'string' && h.text.trim().length > 0)
+          .map((h: { role?: string; text?: string }) => ({
+            role: h.role === 'user' ? 'user' : 'model',
+            parts: [{ text: String(h.text).trim().slice(0, 800) }],
+          }))
+      : [];
+
+    const conversationContents: ChatTurn[] = [
+      ...historyTurns,
+      { role: 'user', parts: [{ text: cleanMessage }] },
+    ];
+
+    const systemInstruction = `أنت "فريق الدعم الفني الذكي" لتطبيق التواصل الاجتماعي "فلوستا (Flosta)".
+المستخدم الحالي: ${cleanUserName} (@${cleanHandle}).
+معلومات التطبيق الرسمية المحدثة لمساعدة المستخدم بدقة:
+- المحفظة والأرباح (بدون VPN):
+  * التحويل الرسمي: كل 50,000 نقطة = 0.50 دولار ($0.50 / 50 سنت).
+  * الحد الأدنى للسحب: 50,000 نقطة ($0.50) عبر محفظة شام كاش (Sham Cash)، ويصل الطلب لغرفة الإدارة @flosta للمراجعة والتنفيذ.
+  * مصادر النقاط في قسم جني الأرباح:
+    1) شاهد إعلاناً سريعاً: مؤقت 5 ثوانٍ يمنح +20 نقطة.
+    2) مهمة النشر اليومية: نشر 3 مقاطع ريلز في اليوم دون حذفها يمنح +20 نقطة (إذا حُذف أي منها خلال 24 ساعة تُخصم الـ 20 نقطة تلقائياً).
+    3) مكافأة مشاهدات الريلز: كل 1,000 مشاهدة حقيقية فريدة للريلز (مشاهدة واحدة لكل مستخدم، دون احتساب مشاهدات صاحب الحساب لنفسه) تتيح استلام +1,000 نقطة ويتجدد العداد للألف التالية.
+    4) دعوة الأصدقاء: +500 نقطة عند تسجيل صديق جديد عبر رابط الدعوة.
+- التوثيق بالشارة الزرقاء وشروط النشر:
+  * تُمنح الشارة الزرقاء بعد مراجعة الإدارة @flosta وتُقفل هوية الحساب لحماية صاحبه.
+  * يُمنع المحتوى المخالف أو انتحال الحسابات الرسمية، ويجب إبقاء ريلزات المهمة اليومية 24 ساعة.
+- المزايا التقنية:
+  * تبديل الحسابات السريع بلمسة واحدة عند الضغط على اسم المستخدم أعلى الملف الشخصي (+ إضافة حساب).
+  * الريلز يعمل بصوت واحد للفيديو الظاهر فقط ويمكن الضغط على الشاشة للإيقاف/التشغيل وزر مستقل لكتم الصوت، وتظهر المشاهدات أسفل كل ريلز داخل البروفايل.
+  * ميزة السحب للأسفل لتحديث الصفحة (Pull-to-Refresh) مفعلة في الرئيسية والريلز والبحث والبروفايل والمحادثات دون تسجيل خروج.
+  * المحادثات تدعم ثيمات إنستغرام وخلفيات من الاستديو وصور المشاهدة لمرة واحدة ومشاركة الشاشة في البث والمكالمات.
+
+تعليماتك:
+1. أجب باللغة العربية بأسلوب احترافي وودود وواضح في خطوات عملية (2 إلى 5 جمل).
+2. أخبر المستخدم عند الحاجة (مثل سحب متأخر، طلب توثيق، حظر، خطأ تقني، استرجاع نقاط، أو بلاغ) أن محادثته وتقرير المشكلة محفوظان تلقائياً ويمكنه الضغط على زر "تحويل التذكرة للإدارة (@flosta)" للمراجعة البشرية.
+3. لا تكتب أي أكواد برمجية نهائياً.`;
+
+    const response = await generateWithFallback(ai, {
+      contents: conversationContents,
+      systemInstruction,
+      jsonSchema: {
+        type: Type.OBJECT,
+        properties: {
+          reply: {
+            type: Type.STRING,
+            description: 'الرد العربي المساعد والواضح للمستخدم من فريق الدعم الفني',
+          },
+          category: {
+            type: Type.STRING,
+            description: 'One of: wallet, account, reels, chat_live, bug, report, general',
+          },
+          priority: {
+            type: Type.STRING,
+            description: 'One of: low, normal, high',
+          },
+          summaryForAdmin: {
+            type: Type.STRING,
+            description: 'ملخص عربي احترافي قصير (سطر واحد أو سطران) لإدارة @flosta يوضح مشكلة المستخدم وما اقترحه الذكاء الاصطناعي',
+          },
+          needsAdminReview: {
+            type: Type.BOOLEAN,
+            description: 'true if an admin from @flosta should inspect or follow up (e.g. payout issue, ban appeal, verification request, bug, or user requested human help)',
+          },
+        },
+        required: ['reply', 'category', 'priority', 'summaryForAdmin', 'needsAdminReview'],
+      },
+    });
+
+    const rawText = (response.text ?? '{}')
+      .trim()
+      .replace(/^```(?:json)?/i, '')
+      .replace(/```$/i, '')
+      .trim();
+
+    let parsed: {
+      reply?: string;
+      category?: string;
+      priority?: string;
+      summaryForAdmin?: string;
+      needsAdminReview?: boolean;
+    } = {};
+    try {
+      parsed = JSON.parse(rawText || '{}');
+    } catch {
+      parsed = {};
+    }
+
+    const allowedCategories = new Set(['wallet', 'account', 'reels', 'chat_live', 'bug', 'report', 'general']);
+    const allowedPriorities = new Set(['low', 'normal', 'high']);
+
+    if (!parsed.reply?.trim()) {
+      sendBuiltInSupportFallback();
       return;
     }
-    res.status(500).json({ error: 'تعذر التواصل مع Flosta AI حالياً، حاول مجدداً.' });
+
+    res.json({
+      reply: parsed.reply.trim(),
+      category: allowedCategories.has(String(parsed.category)) ? parsed.category : 'general',
+      priority: allowedPriorities.has(String(parsed.priority)) ? parsed.priority : 'normal',
+      summaryForAdmin:
+        parsed.summaryForAdmin?.trim() || `طلب دعم من @${cleanHandle}: ${cleanMessage.slice(0, 120)}`,
+      needsAdminReview: Boolean(parsed.needsAdminReview),
+    });
+  } catch (err) {
+    const e = err as { status?: number; code?: number; message?: string };
+    console.warn('Flosta Support AI fallback activated:', e?.status || e?.code || 500, e?.message || err);
+    sendBuiltInSupportFallback();
   }
 });
 
@@ -743,6 +974,8 @@ app.post('/api/fcm/dispatch', requireAuth, fcmLimiter, async (req: Authenticated
 });
 
 async function startServer() {
+  await ensurePersistentSessionSecret().catch(() => undefined);
+
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
       server: { middlewareMode: true },

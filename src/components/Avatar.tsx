@@ -20,6 +20,25 @@ const SIZE_MAP = {
   xl: 'w-22 h-22 text-2xl',
 };
 
+const FALLBACK_GRADIENTS = [
+  'bg-gradient-to-tr from-sky-600 to-cyan-500',
+  'bg-gradient-to-tr from-fuchsia-600 to-pink-500',
+  'bg-gradient-to-tr from-emerald-600 to-teal-500',
+  'bg-gradient-to-tr from-amber-600 to-orange-500',
+  'bg-gradient-to-tr from-violet-600 to-purple-500',
+  'bg-gradient-to-tr from-rose-600 to-pink-500',
+  'bg-gradient-to-tr from-indigo-600 to-sky-500',
+  'bg-gradient-to-tr from-teal-600 to-emerald-500',
+];
+
+function getAvatarGradient(name: string): string {
+  let hash = 0;
+  for (let i = 0; i < name.length; i += 1) {
+    hash = (hash * 31 + name.charCodeAt(i)) >>> 0;
+  }
+  return FALLBACK_GRADIENTS[hash % FALLBACK_GRADIENTS.length];
+}
+
 export const Avatar: React.FC<AvatarProps> = ({
   src,
   name,
@@ -34,14 +53,17 @@ export const Avatar: React.FC<AvatarProps> = ({
   const sizeClasses = SIZE_MAP[size];
 
   const safeSrc = sanitizeMediaUrl(src);
+  const hasImage = Boolean(safeSrc && !imgError);
 
   const inner = (
     <div
-      className={`${sizeClasses} rounded-full overflow-hidden bg-zinc-900 border border-zinc-800 flex items-center justify-center shrink-0 select-none ${
+      className={`${sizeClasses} rounded-full overflow-hidden ${
+        hasImage ? 'bg-zinc-900 border border-zinc-800' : `${getAvatarGradient(name || 'ف')} border border-white/15`
+      } flex items-center justify-center shrink-0 select-none ${
         !hasStory ? className : ''
       }`}
     >
-      {safeSrc && !imgError ? (
+      {hasImage ? (
         <img
           src={safeSrc}
           alt={name}
@@ -50,7 +72,7 @@ export const Avatar: React.FC<AvatarProps> = ({
           className="w-full h-full object-cover"
         />
       ) : (
-        <span className="font-display font-bold text-zinc-200">{initial}</span>
+        <span className="font-display font-bold text-white drop-shadow-sm">{initial}</span>
       )}
     </div>
   );

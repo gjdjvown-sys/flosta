@@ -365,7 +365,7 @@ export const CommentsSheet: React.FC<CommentsSheetProps> = ({
           <div className="px-3 pb-1.5 border-t border-zinc-900 bg-zinc-950">
             <MentionAutocomplete
               query={getActiveMentionQuery(text)}
-              users={Object.values(usersMap)}
+              users={Object.values(usersMap).filter((u) => !u.isVirtualFan)}
               excludeUserId={currentUser.id}
               onSelect={(u) => setText((prev) => applyMentionReplacement(prev, u.username))}
             />

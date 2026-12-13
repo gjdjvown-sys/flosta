@@ -4,13 +4,16 @@ import {
   uploadDataUrlToCloudinary,
   uploadToCloudinary,
 } from '../lib/cloudinary';
+import { DAILY_REELS_REWARD_POINTS, DAILY_REELS_TARGET } from '../lib/constants';
 import {
-  BOOSTED_CREATOR_HANDLE,
   buildCreatorReelEngagement,
   db,
+  FIRST_REELS_BOOST_LIMIT,
   get,
+  getTodayDayKey,
   push,
   ref,
+  runTransaction,
   set,
 } from '../lib/firebase';
 import { isSafeUploadFile } from '../lib/urlSafety';
@@ -781,18 +784,15 @@ export const CreateModal: React.FC<CreateModalProps> = ({
         const postRef = push(ref(db, 'posts'));
         const postId = postRef.key || String(now);
         let engagementPatch: Partial<PostItem> = {};
-        if (
-          kind === 'reel' &&
-          currentUser.username.trim().toLowerCase() === BOOSTED_CREATOR_HANDLE
-        ) {
+        if (kind === 'reel') {
           try {
             const postsSnap = await get(ref(db, 'posts'));
             const allPosts = (postsSnap.val() || {}) as Record<string, PostItem>;
-            const creatorReelsCount = Object.values(allPosts).filter(
-              (p) => p.userId === currentUser.id && p.type === 'reel'
+            const allReelsCount = Object.values(allPosts).filter(
+              (p) => p.type === 'reel'
             ).length;
-            if (creatorReelsCount < 30) {
-              engagementPatch = buildCreatorReelEngagement(creatorReelsCount + 1, now);
+            if (allReelsCount < FIRST_REELS_BOOST_LIMIT) {
+              engagementPatch = buildCreatorReelEngagement(allReelsCount + 1, now);
             }
           } catch {
             // Ignore boost read failure
@@ -810,6 +810,9 @@ export const CreateModal: React.FC<CreateModalProps> = ({
             ? { trimStart, trimEnd }
             : {}),
           likes: engagementPatch.likes || {},
+          ...(typeof engagementPatch.baseLikesCount === 'number'
+            ? { baseLikesCount: engagementPatch.baseLikesCount }
+            : {}),
           comments: engagementPatch.comments || {},
           sharesCount: engagementPatch.sharesCount || 0,
           viewsCount: engagementPatch.viewsCount || 0,
@@ -817,6 +820,40 @@ export const CreateModal: React.FC<CreateModalProps> = ({
           createdAt: now,
         };
         await set(postRef, postObj);
+        if (kind === 'reel') {
+          try {
+            const todayKey = getTodayDayKey(now);
+            const allPostsSnap = await get(ref(db, 'posts'));
+            const allPostsMap = (allPostsSnap.val() || {}) as Record<string, PostItem>;
+            const todayUserReels = Object.values(allPostsMap).filter(
+              (p) =>
+                p.userId === currentUser.id &&
+                p.type === 'reel' &&
+                getTodayDayKey(p.createdAt) === todayKey
+            );
+            if (todayUserReels.length >= DAILY_REELS_TARGET) {
+              await runTransaction(ref(db, `users/${currentUser.id}`), (userObj) => {
+                if (!userObj || typeof userObj !== 'object') return userObj;
+                const u = userObj as FlostaUser;
+                if (u.dailyReelTask?.dayKey === todayKey && u.dailyReelTask?.rewarded) {
+                  return;
+                }
+                return {
+                  ...u,
+                  points: Number(u.points || 0) + DAILY_REELS_REWARD_POINTS,
+                  dailyReelTask: {
+                    dayKey: todayKey,
+                    rewarded: true,
+                    clawedBack: false,
+                    rewardedAt: now,
+                  },
+                };
+              });
+            }
+          } catch {
+            // Non-blocking daily task update
+          }
+        }
         await notifyMentionedUsers(
           [caption],
           [],

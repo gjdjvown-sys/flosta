@@ -10,32 +10,40 @@ import {
   BellIcon,
   CloseIcon,
   CreateIcon,
+  DownloadIcon,
   FlostaBrandMark,
   HomeIcon,
   LiveRadioIcon,
   MessengerIcon,
   ReelsIcon,
   SearchIcon,
+  SparkIcon,
   WalletIcon,
 } from './components/Icons';
 import { LiveStreamModal } from './components/LiveStreamModal';
 import { NotificationsModal } from './components/NotificationsModal';
 import { PostCard } from './components/PostCard';
 import { ProfileView } from './components/ProfileView';
+import { PullToRefreshIndicator, usePullToRefresh } from './components/PullToRefresh';
 import { ReelsView } from './components/ReelsView';
 import { ReportModal, ReportTarget } from './components/ReportModal';
 import { extractMentionedUsers } from './components/RichMentionText';
 import { SearchView } from './components/SearchView';
 import { StoryViewer } from './components/StoryViewer';
+import { SupportModal } from './components/SupportModal';
 import { WalletModal } from './components/WalletModal';
 import { setAuthSessionToken } from './lib/authSession';
+import { useBackHandler } from './lib/backStack';
+import { DAILY_REELS_REWARD_POINTS, DAILY_REELS_TARGET } from './lib/constants';
 import {
-  BOOSTED_CREATOR_HANDLE,
   buildCreatorReelEngagement,
   db,
+  FIRST_REELS_BOOST_LIMIT,
   get,
   getChatId,
+  getTodayDayKey,
   isPrimaryAdminUser,
+  MIN_BOOSTED_REEL_LIKES,
   OFFICIAL_IDS,
   onValue,
   push,
@@ -48,6 +56,7 @@ import {
   set,
   update,
 } from './lib/firebase';
+import { downloadReelWithFlostaWatermark } from './lib/reelDownloader';
 import { sanitizeMediaUrl } from './lib/urlSafety';
 import {
   notifyFollowersOfLive,
@@ -71,22 +80,64 @@ import {
 } from './types';
 
 const SAVED_ACCOUNTS_KEY = 'flosta_saved_accounts_v1';
+const ACTIVE_UID_KEY = 'flosta_active_uid_v1';
+
+function buildSavedSessionFallback(acc: SavedSession): FlostaUser {
+  return {
+    id: acc.id,
+    username: acc.username,
+    fullName: acc.fullName,
+    bio: '',
+    avatar: acc.avatar,
+    passwordHash: '',
+    verified: acc.verified,
+    followersCount: 0,
+    followingIds: {},
+    followerIds: {},
+    points: 0,
+    coins: 0,
+    usdBalance: 0,
+    createdAt: Date.now(),
+  };
+}
+
+function readStoredSavedAccounts(): SavedSession[] {
+  try {
+    const raw = localStorage.getItem(SAVED_ACCOUNTS_KEY);
+    return raw ? (JSON.parse(raw) as SavedSession[]) : [];
+  } catch {
+    return [];
+  }
+}
 
 export default function App() {
   const [booting, setBooting] = useState(true);
-  // Active session UID is held strictly in memory and established only after server-verified auth
-  const [activeUid, setActiveUid] = useState<string | null>(null);
-  const [switchPrefillIdentifier, setSwitchPrefillIdentifier] = useState('');
-  const [savedAccounts, setSavedAccounts] = useState<SavedSession[]>(() => {
+  const [savedAccounts, setSavedAccounts] = useState<SavedSession[]>(readStoredSavedAccounts);
+  const [activeUid, setActiveUid] = useState<string | null>(() => {
     try {
-      localStorage.removeItem('flosta_active_uid_v1');
-      const raw = localStorage.getItem(SAVED_ACCOUNTS_KEY);
-      return raw ? (JSON.parse(raw) as SavedSession[]) : [];
+      const storedUid = localStorage.getItem(ACTIVE_UID_KEY);
+      if (!storedUid) return null;
+      const list = readStoredSavedAccounts();
+      const matched = list.find((a) => a.id === storedUid);
+      if (matched?.sessionToken) {
+        setAuthSessionToken(matched.sessionToken);
+      }
+      return storedUid;
     } catch {
-      return [];
+      return null;
     }
   });
-  const [sessionUserFallback, setSessionUserFallback] = useState<FlostaUser | null>(null);
+  const [switchPrefillIdentifier, setSwitchPrefillIdentifier] = useState('');
+  const [sessionUserFallback, setSessionUserFallback] = useState<FlostaUser | null>(() => {
+    try {
+      const storedUid = localStorage.getItem(ACTIVE_UID_KEY);
+      if (!storedUid) return null;
+      const matched = readStoredSavedAccounts().find((a) => a.id === storedUid);
+      return matched ? buildSavedSessionFallback(matched) : null;
+    } catch {
+      return null;
+    }
+  });
 
   // Cloud synchronized RTDB collections
   const [usersMap, setUsersMap] = useState<Record<string, FlostaUser>>({});
@@ -107,6 +158,7 @@ export default function App() {
   const [chatPartnerId, setChatPartnerId] = useState<string | null>(null);
   const [walletOpen, setWalletOpen] = useState(false);
   const [adminRoomOpen, setAdminRoomOpen] = useState(false);
+  const [supportOpen, setSupportOpen] = useState(false);
   const [reportDecisionModal, setReportDecisionModal] = useState<{
     title: string;
     message: string;
@@ -141,6 +193,12 @@ export default function App() {
   const [shareNote, setShareNote] = useState('');
   const [shareSearch, setShareSearch] = useState('');
   const [sentShareIds, setSentShareIds] = useState<Record<string, boolean>>({});
+  const [reelDownloadState, setReelDownloadState] = useState<{
+    active: boolean;
+    progress: number;
+    label: string;
+  }>({ active: false, progress: 0, label: '' });
+  const reelDownloadAbortRef = useRef<AbortController | null>(null);
   const [detailPostId, setDetailPostId] = useState<string | null>(null);
   const [startLiveModalOpen, setStartLiveModalOpen] = useState(false);
   const [liveTitle, setLiveTitle] = useState('');
@@ -165,13 +223,113 @@ export default function App() {
     }, 3200);
   };
 
-  // Seed official accounts & subscribe to core RTDB streams
+  const refreshFeedAndAccountData = async (
+    _scope: 'home' | 'reels' | 'profile' | 'search' | 'all' = 'all'
+  ) => {
+    const uid = activeUid;
+    const tasks: Promise<unknown>[] = [
+      get(ref(db, 'users')).then((snap) => {
+        if (snap.exists() || snap.val() !== null) {
+          setUsersMap((snap.val() || {}) as Record<string, FlostaUser>);
+        }
+      }),
+      get(ref(db, 'posts')).then((snap) => {
+        const val = (snap.val() || {}) as Record<string, PostItem>;
+        const sorted = Object.values(val).sort((a, b) => b.createdAt - a.createdAt);
+        setPosts(sorted);
+      }),
+      get(ref(db, 'stories')).then((snap) => {
+        const now = Date.now();
+        const val = (snap.val() || {}) as Record<string, StoryItem>;
+        const valid = Object.values(val)
+          .filter((s) => s.expiresAt > now)
+          .sort((a, b) => b.createdAt - a.createdAt);
+        setStories(valid);
+      }),
+      get(ref(db, 'liveStreams')).then((snap) => {
+        const val = (snap.val() || {}) as Record<string, LiveStream>;
+        const active = Object.values(val)
+          .filter((l) => l.active)
+          .sort((a, b) => b.startedAt - a.startedAt);
+        setLiveStreams(active);
+      }),
+    ];
+
+    if (uid) {
+      tasks.push(
+        get(ref(db, `notifications/${uid}`)).then((snap) => {
+          const val = (snap.val() || {}) as Record<string, PushNotificationItem>;
+          const sorted = Object.values(val).sort((a, b) => b.createdAt - a.createdAt);
+          setNotifications(sorted);
+        }),
+        get(ref(db, `callLogs/${uid}`)).then((snap) => {
+          const val = (snap.val() || {}) as Record<string, CallLogItem>;
+          const sorted = Object.values(val).sort((a, b) => b.createdAt - a.createdAt);
+          setCallLogs(sorted);
+        })
+      );
+    }
+
+    await Promise.allSettled(tasks);
+    if (uid) {
+      const saved = readStoredSavedAccounts().find((a) => a.id === uid);
+      if (saved?.sessionToken) {
+        refreshDeviceToken(uid, saved.sessionToken);
+      }
+    }
+  };
+
+  const refreshDeviceToken = (uid: string, token?: string) => {
+    if (!token) return;
+    fetch('/api/auth/refresh', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ sessionToken: token }),
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { valid?: boolean; sessionToken?: string } | null) => {
+        if (!data?.valid || !data.sessionToken) return;
+        const freshToken = data.sessionToken;
+        setActiveUid((cur) => {
+          if (cur === uid) {
+            setAuthSessionToken(freshToken);
+          }
+          return cur;
+        });
+        setSavedAccounts((prev) => {
+          const next = prev.map((a) =>
+            a.id === uid ? { ...a, sessionToken: freshToken } : a
+          );
+          try {
+            localStorage.setItem(SAVED_ACCOUNTS_KEY, JSON.stringify(next));
+          } catch {
+            // Ignore storage quota
+          }
+          return next;
+        });
+      })
+      .catch(() => undefined);
+  };
+
+  // Seed official accounts & subscribe to core RTDB streams (fast splash screen max 320ms)
   useEffect(() => {
-    seedOfficialAccountsAndContent().finally(() => setBooting(false));
+    const splashTimer = window.setTimeout(() => setBooting(false), 320);
+    seedOfficialAccountsAndContent().catch(() => undefined);
     registerMessagingServiceWorker();
+
+    if (activeUid) {
+      const saved = readStoredSavedAccounts().find((a) => a.id === activeUid);
+      if (saved?.sessionToken) {
+        refreshDeviceToken(activeUid, saved.sessionToken);
+      }
+    }
 
     const unsubUsers = onValue(ref(db, 'users'), (snap) => {
       setUsersMap((snap.val() || {}) as Record<string, FlostaUser>);
+      setBooting(false);
     });
 
     const unsubPosts = onValue(ref(db, 'posts'), (snap) => {
@@ -198,6 +356,7 @@ export default function App() {
     });
 
     return () => {
+      window.clearTimeout(splashTimer);
       unsubUsers();
       unsubPosts();
       unsubStories();
@@ -205,49 +364,108 @@ export default function App() {
     };
   }, []);
 
+  // Hardware Back button / browser popstate LIFO closing for all modals & views
+  useBackHandler(chatOpen, () => setChatOpen(false));
+  useBackHandler(Boolean(storyViewerState), () => setStoryViewerState(null));
+  useBackHandler(Boolean(commentsPostId), () => setCommentsPostId(null));
+  useBackHandler(Boolean(detailPostId), () => setDetailPostId(null));
+  useBackHandler(walletOpen, () => setWalletOpen(false));
+  useBackHandler(adminRoomOpen, () => setAdminRoomOpen(false));
+  useBackHandler(supportOpen, () => setSupportOpen(false));
+  useBackHandler(notificationsOpen, () => setNotificationsOpen(false));
+  useBackHandler(createOpen, () => {
+    setCreateOpen(false);
+    setCreateInitialKind('post');
+    setSharedQaDraft(null);
+  });
+  useBackHandler(Boolean(reportTarget), () => setReportTarget(null));
+  useBackHandler(startLiveModalOpen, () => setStartLiveModalOpen(false));
+  useBackHandler(Boolean(sharePostTarget), () => {
+    reelDownloadAbortRef.current?.abort();
+    reelDownloadAbortRef.current = null;
+    setReelDownloadState({ active: false, progress: 0, label: '' });
+    setSharePostTarget(null);
+  });
+  useBackHandler(addAccountOpen, () => {
+    setAddAccountOpen(false);
+    setSwitchPrefillIdentifier('');
+  });
+  useBackHandler(Boolean(activeLive), () => {
+    preacquiredLiveStream?.getTracks().forEach((t) => t.stop());
+    setPreacquiredLiveStream(null);
+    setActiveLive(null);
+  });
+  useBackHandler(Boolean(activeCall), () => setActiveCall(null));
+  useBackHandler(Boolean(reportDecisionModal), () => setReportDecisionModal(null));
+  useBackHandler(Boolean(incomingBattleInvite), () => setIncomingBattleInvite(null));
+
   const currentUser = activeUid
     ? usersMap[activeUid] || (sessionUserFallback?.id === activeUid ? sessionUserFallback : undefined)
     : undefined;
 
-  // Ensure first 30 reels published by @dbjshvs receive engagement, likes & views
+  // Ensure first 500 published reels receive at least 18,000 likes & engagement
   useEffect(() => {
-    const creatorUser = Object.values(usersMap).find(
-      (u) => u.username?.toLowerCase() === BOOSTED_CREATOR_HANDLE
-    );
-    if (!creatorUser || posts.length === 0) return;
+    if (posts.length === 0) return;
 
-    const creatorReelsAsc = posts
-      .filter((p) => p.userId === creatorUser.id && p.type === 'reel')
+    const first500ReelsAsc = posts
+      .filter((p) => p.type === 'reel')
       .sort((a, b) => a.createdAt - b.createdAt)
-      .slice(0, 30);
+      .slice(0, FIRST_REELS_BOOST_LIMIT);
 
-    creatorReelsAsc.forEach((reel, idx) => {
-      if (reel.autoBoosted || boostedReelsCheckedRef.current.has(reel.id)) return;
+    const batchUpdates: Record<string, unknown> = {};
+
+    first500ReelsAsc.forEach((reel, idx) => {
+      const currentLikesTotal =
+        (reel.baseLikesCount || 0) + Object.keys(reel.likes || {}).length;
+      const hasFanComments = Object.keys(reel.comments || {}).some((cid) =>
+        cid.startsWith('c_fan_')
+      );
+      if (
+        (currentLikesTotal >= MIN_BOOSTED_REEL_LIKES && hasFanComments) ||
+        boostedReelsCheckedRef.current.has(reel.id)
+      ) {
+        return;
+      }
       boostedReelsCheckedRef.current.add(reel.id);
 
       const engagement = buildCreatorReelEngagement(idx + 1, reel.createdAt || Date.now());
       const mergedLikes = { ...engagement.likes, ...(reel.likes || {}) };
       const mergedComments = { ...engagement.comments, ...(reel.comments || {}) };
-      update(ref(db, `posts/${reel.id}`), {
-        likes: mergedLikes,
-        comments: mergedComments,
-        sharesCount: Math.max(reel.sharesCount || 0, engagement.sharesCount),
-        viewsCount: Math.max(reel.viewsCount || 0, engagement.viewsCount),
-        autoBoosted: true,
-      }).catch(() => undefined);
-    });
-  }, [posts, usersMap]);
 
-  // Keep savedAccounts list synchronized with currentUser edits
+      batchUpdates[`posts/${reel.id}/likes`] = mergedLikes;
+      batchUpdates[`posts/${reel.id}/baseLikesCount`] = Math.max(
+        reel.baseLikesCount || 0,
+        engagement.baseLikesCount
+      );
+      batchUpdates[`posts/${reel.id}/comments`] = mergedComments;
+      batchUpdates[`posts/${reel.id}/sharesCount`] = Math.max(
+        reel.sharesCount || 0,
+        engagement.sharesCount
+      );
+      batchUpdates[`posts/${reel.id}/viewsCount`] = Math.max(
+        reel.viewsCount || 0,
+        engagement.viewsCount
+      );
+      batchUpdates[`posts/${reel.id}/autoBoosted`] = true;
+    });
+
+    if (Object.keys(batchUpdates).length > 0) {
+      update(ref(db), batchUpdates).catch(() => undefined);
+    }
+  }, [posts]);
+
+  // Keep savedAccounts list synchronized with currentUser edits while preserving sessionToken
   useEffect(() => {
     if (!currentUser) return;
     setSavedAccounts((prev) => {
+      const existing = prev.find((a) => a.id === currentUser.id);
       const nextSession: SavedSession = {
         id: currentUser.id,
         username: currentUser.username,
         fullName: currentUser.fullName,
         avatar: currentUser.avatar,
         verified: currentUser.verified,
+        ...(existing?.sessionToken ? { sessionToken: existing.sessionToken } : {}),
       };
       const filtered = prev.filter((a) => a.id !== currentUser.id);
       const next = [nextSession, ...filtered];
@@ -400,6 +618,27 @@ export default function App() {
     if (sessionToken) {
       setAuthSessionToken(sessionToken);
     }
+    setSavedAccounts((prev) => {
+      const existing = prev.find((a) => a.id === user.id);
+      const nextEntry: SavedSession = {
+        id: user.id,
+        username: user.username,
+        fullName: user.fullName,
+        avatar: user.avatar,
+        verified: user.verified,
+        ...(sessionToken || existing?.sessionToken
+          ? { sessionToken: sessionToken || existing?.sessionToken }
+          : {}),
+      };
+      const next = [nextEntry, ...prev.filter((a) => a.id !== user.id)];
+      try {
+        localStorage.setItem(SAVED_ACCOUNTS_KEY, JSON.stringify(next));
+        localStorage.setItem(ACTIVE_UID_KEY, user.id);
+      } catch {
+        // Ignore storage quota error
+      }
+      return next;
+    });
     setSessionUserFallback(user);
     setActiveUid(user.id);
     setAddAccountOpen(false);
@@ -416,16 +655,48 @@ export default function App() {
       showToast('تم حظر هذا الحساب لمخالفة قواعد وشروط فلوستا.');
       return;
     }
-    setSwitchPrefillIdentifier(handle ? `@${handle}` : '');
-    setAddAccountOpen(true);
+    if (!targetSaved && !targetUser) {
+      setSwitchPrefillIdentifier(handle ? `@${handle}` : '');
+      setAddAccountOpen(true);
+      return;
+    }
+
+    setAuthSessionToken(targetSaved?.sessionToken || null);
+    try {
+      localStorage.setItem(ACTIVE_UID_KEY, userId);
+    } catch {
+      // Ignore storage quota error
+    }
+    setSessionUserFallback(
+      targetUser || (targetSaved ? buildSavedSessionFallback(targetSaved) : null)
+    );
+    setActiveUid(userId);
+    setAddAccountOpen(false);
+    setAdminRoomOpen(false);
+    setWalletOpen(false);
+    setSupportOpen(false);
+    setChatOpen(false);
+    setViewedProfileId(null);
+    setActiveTab('home');
+
+    if (targetSaved?.sessionToken) {
+      refreshDeviceToken(userId, targetSaved.sessionToken);
+    }
+    showToast(`تم التبديل السريع إلى @${handle}`);
   };
 
   const handleLogout = () => {
     setAuthSessionToken(null);
+    try {
+      localStorage.removeItem(ACTIVE_UID_KEY);
+    } catch {
+      // Ignore storage error
+    }
     setSessionUserFallback(null);
     setActiveUid(null);
     setAdminRoomOpen(false);
     setWalletOpen(false);
+    setSupportOpen(false);
     setChatOpen(false);
   };
 
@@ -641,9 +912,50 @@ export default function App() {
     if (post.userId !== currentUser.id && !isAdmin) return;
     try {
       await remove(ref(db, `posts/${post.id}`));
+      let clawedBackDaily = false;
+
+      // Auto-deduct the 20 daily points if a user deletes a reel within 24 hours
+      if (post.type === 'reel' && Date.now() - post.createdAt < 24 * 60 * 60 * 1000) {
+        const postDayKey = getTodayDayKey(post.createdAt);
+        const remainingTodayReels = posts.filter(
+          (p) =>
+            p.id !== post.id &&
+            p.userId === post.userId &&
+            p.type === 'reel' &&
+            getTodayDayKey(p.createdAt) === postDayKey
+        ).length;
+
+        if (remainingTodayReels < DAILY_REELS_TARGET) {
+          const txRes = await runTransaction(ref(db, `users/${post.userId}`), (userObj) => {
+            if (!userObj || typeof userObj !== 'object') return userObj;
+            const u = userObj as FlostaUser;
+            if (u.dailyReelTask?.dayKey !== postDayKey || !u.dailyReelTask?.rewarded) {
+              return;
+            }
+            return {
+              ...u,
+              points: Math.max(0, Number(u.points || 0) - DAILY_REELS_REWARD_POINTS),
+              dailyReelTask: {
+                dayKey: postDayKey,
+                rewarded: false,
+                clawedBack: true,
+                rewardedAt: u.dailyReelTask.rewardedAt || Date.now(),
+              },
+            };
+          });
+          clawedBackDaily = Boolean(txRes.committed);
+        }
+      }
+
       if (detailPostId === post.id) setDetailPostId(null);
       if (commentsPostId === post.id) setCommentsPostId(null);
-      showToast(post.type === 'reel' ? 'تم حذف الريلز بنجاح' : 'تم حذف المنشور بنجاح');
+      showToast(
+        clawedBackDaily
+          ? 'تم حذف الريلز وخصم 20 نقطة تلقائياً لحذفه خلال 24 ساعة'
+          : post.type === 'reel'
+          ? 'تم حذف الريلز بنجاح'
+          : 'تم حذف المنشور بنجاح'
+      );
     } catch {
       showToast('تعذر الحذف الآن، حاول مرة أخرى');
     }
@@ -818,7 +1130,56 @@ export default function App() {
     setShareNote('');
     setShareSearch('');
     setSentShareIds({});
+    reelDownloadAbortRef.current?.abort();
+    reelDownloadAbortRef.current = null;
+    setReelDownloadState({ active: false, progress: 0, label: '' });
     setSharePostTarget(target);
+  };
+
+  const closeShareModal = () => {
+    reelDownloadAbortRef.current?.abort();
+    reelDownloadAbortRef.current = null;
+    setReelDownloadState({ active: false, progress: 0, label: '' });
+    setSharePostTarget(null);
+  };
+
+  const handleDownloadSharedReel = async () => {
+    if (!sharePostTarget || sharePostTarget.type !== 'reel' || !sharePostTarget.mediaUrl) return;
+    if (reelDownloadState.active) return;
+
+    const controller = new AbortController();
+    reelDownloadAbortRef.current = controller;
+    setReelDownloadState({
+      active: true,
+      progress: 4,
+      label: 'جاري تجهيز الريلز بشعار فلوستا...',
+    });
+
+    try {
+      const result = await downloadReelWithFlostaWatermark({
+        mediaUrl: sharePostTarget.mediaUrl,
+        mediaType: sharePostTarget.mediaType || 'video',
+        authorUsername: sharePostTarget.authorUsername || 'flosta',
+        signal: controller.signal,
+        onProgress: (progress, label) => {
+          setReelDownloadState({ active: true, progress, label });
+        },
+      });
+      showToast(
+        result.watermarked
+          ? 'تم تنزيل الريلز مع شعار فلوستا بنجاح'
+          : 'تم بدء تنزيل الريلز بنجاح'
+      );
+    } catch (err) {
+      if ((err as { name?: string })?.name !== 'AbortError') {
+        showToast('تعذر تنزيل الريلز حالياً، حاول مرة أخرى');
+      }
+    } finally {
+      if (reelDownloadAbortRef.current === controller) {
+        reelDownloadAbortRef.current = null;
+      }
+      setReelDownloadState({ active: false, progress: 0, label: '' });
+    }
   };
 
   const handleShareToFriend = async (friendId: string) => {
@@ -915,9 +1276,16 @@ export default function App() {
 
   if (booting) {
     return (
-      <div className="min-h-screen bg-black flex flex-col items-center justify-center gap-3">
-        <FlostaBrandMark className="w-10 h-10 text-white" />
-        <p className="text-xs text-zinc-400">جاري تحميل فلوستا...</p>
+      <div className="min-h-screen bg-black flex flex-col items-center justify-center gap-4">
+        <div className="w-16 h-16 rounded-3xl bg-gradient-to-tr from-[#0095F6] via-sky-500 to-fuchsia-500 p-[2px] shadow-2xl">
+          <div className="w-full h-full rounded-[22px] bg-black flex items-center justify-center">
+            <FlostaBrandMark className="w-9 h-9 text-white" />
+          </div>
+        </div>
+        <div className="text-center space-y-1">
+          <p className="text-lg font-display font-extrabold text-white tracking-tight">فلوستا</p>
+          <p className="text-[11px] text-zinc-500">جاري الفتح الفوري...</p>
+        </div>
       </div>
     );
   }
@@ -926,6 +1294,7 @@ export default function App() {
     return (
       <AuthScreen
         onSuccess={handleAuthSuccess}
+        onQuickSwitch={handleSwitchAccount}
         savedAccounts={savedAccounts}
       />
     );
@@ -1017,6 +1386,13 @@ export default function App() {
                 key={item.id}
                 type="button"
                 onClick={() => {
+                  if (activeTab === item.id) {
+                    if (item.id === 'reels') {
+                      window.dispatchEvent(new CustomEvent('flosta:reels-scroll-top'));
+                    } else {
+                      window.scrollTo({ top: 0, behavior: 'smooth' });
+                    }
+                  }
                   setActiveTab(item.id as NavTab);
                   if (item.id === 'profile') setViewedProfileId(null);
                 }}
@@ -1089,6 +1465,15 @@ export default function App() {
               <WalletIcon className="w-6 h-6 text-sky-400" />
               <span>المحفظة والأرباح</span>
             </button>
+
+            <button
+              type="button"
+              onClick={() => setSupportOpen(true)}
+              className="w-full flex items-center gap-3.5 px-3 py-3 rounded-xl text-sm font-medium text-zinc-300 hover:bg-zinc-900/60 transition-colors"
+            >
+              <SparkIcon className="w-6 h-6 text-emerald-400" />
+              <span>فريق الدعم الفني</span>
+            </button>
           </nav>
         </div>
 
@@ -1119,6 +1504,15 @@ export default function App() {
             </div>
 
             <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setSupportOpen(true)}
+                aria-label="فريق الدعم الفني"
+                className="min-h-[44px] min-w-[44px] flex items-center justify-center text-sky-400"
+              >
+                <SparkIcon className="w-5 h-5" />
+              </button>
+
               <button
                 type="button"
                 onClick={() => setStartLiveModalOpen(true)}
@@ -1159,7 +1553,35 @@ export default function App() {
         )}
 
         {/* Tab Views */}
-        <main className="flex-1">
+        <AppPullToRefreshMain
+          enabled={Boolean(
+            currentUser &&
+              !chatOpen &&
+              !storyViewerState &&
+              !activeLive &&
+              !activeCall &&
+              !createOpen &&
+              !walletOpen &&
+              !adminRoomOpen &&
+              !supportOpen &&
+              !notificationsOpen &&
+              !commentsPostId &&
+              !detailPostId &&
+              !reportTarget &&
+              !startLiveModalOpen &&
+              !sharePostTarget &&
+              !addAccountOpen &&
+              !reportDecisionModal &&
+              !incomingBattleInvite &&
+              (activeTab === 'home' || activeTab === 'profile' || activeTab === 'search')
+          )}
+          activeTab={activeTab}
+          onRefresh={() =>
+            refreshFeedAndAccountData(
+              activeTab === 'profile' ? 'profile' : activeTab === 'search' ? 'search' : 'home'
+            )
+          }
+        >
           {activeTab === 'home' && (
             <div className="max-w-[540px] mx-auto w-full">
               {/* Stories & Live Streams Horizontal Bar */}
@@ -1350,6 +1772,7 @@ export default function App() {
               onOpenReport={setReportTarget}
               onDeleteReel={handleDeletePost}
               onRecordView={handleRecordVideoView}
+              onRefresh={() => refreshFeedAndAccountData('reels')}
               onOpenProfile={(uid) => {
                 setViewedProfileId(uid === currentUser.id ? null : uid);
                 setActiveTab('profile');
@@ -1374,6 +1797,7 @@ export default function App() {
               }}
               onOpenWallet={() => setWalletOpen(true)}
               onOpenAdminRoom={() => setAdminRoomOpen(true)}
+              onOpenSupport={() => setSupportOpen(true)}
               onStartLive={() => setStartLiveModalOpen(true)}
               onSwitchAccount={handleSwitchAccount}
               onOpenAddAccount={() => {
@@ -1388,7 +1812,7 @@ export default function App() {
               }}
             />
           )}
-        </main>
+        </AppPullToRefreshMain>
       </div>
 
       {/* Mobile Fixed Bottom Navigation Bar (5 Instagram Tabs) */}
@@ -1396,6 +1820,9 @@ export default function App() {
         <button
           type="button"
           onClick={() => {
+            if (activeTab === 'home') {
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }
             setActiveTab('home');
             setViewedProfileId(null);
           }}
@@ -1435,7 +1862,12 @@ export default function App() {
 
         <button
           type="button"
-          onClick={() => setActiveTab('reels')}
+          onClick={() => {
+            if (activeTab === 'reels') {
+              window.dispatchEvent(new CustomEvent('flosta:reels-scroll-top'));
+            }
+            setActiveTab('reels');
+          }}
           aria-label="الريلز"
           className={`relative h-full flex items-center justify-center transition-colors ${
             activeTab === 'reels' ? 'text-white' : 'text-zinc-400'
@@ -1450,6 +1882,9 @@ export default function App() {
         <button
           type="button"
           onClick={() => {
+            if (activeTab === 'profile' && !viewedProfileId) {
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }
             setViewedProfileId(null);
             setActiveTab('profile');
           }}
@@ -1569,6 +2004,7 @@ export default function App() {
           }}
           onToggleBlockUser={handleToggleBlockUser}
           onOpenReport={setReportTarget}
+          onRefreshGlobal={() => refreshFeedAndAccountData('all')}
         />
       )}
 
@@ -1587,7 +2023,17 @@ export default function App() {
       {walletOpen && (
         <WalletModal
           currentUser={currentUser}
+          posts={posts}
           onClose={() => setWalletOpen(false)}
+        />
+      )}
+
+      {supportOpen && (
+        <SupportModal
+          currentUser={currentUser}
+          usersMap={usersMap}
+          onClose={() => setSupportOpen(false)}
+          onToast={showToast}
         />
       )}
 
@@ -1865,17 +2311,17 @@ export default function App() {
       {sharePostTarget && (
         <div
           className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
-          onClick={() => setSharePostTarget(null)}
+          onClick={closeShareModal}
         >
           <div
             onClick={(e) => e.stopPropagation()}
             className="w-full sm:max-w-sm bg-zinc-950 border-t sm:border border-zinc-800 rounded-t-3xl sm:rounded-2xl p-4 space-y-3"
           >
             <div className="flex items-center justify-between pb-2 border-b border-zinc-900">
-              <h3 className="text-sm font-display font-bold text-white">مشاركة في المحادثات</h3>
+              <h3 className="text-sm font-display font-bold text-white">مشاركة وتنزيل</h3>
               <button
                 type="button"
-                onClick={() => setSharePostTarget(null)}
+                onClick={closeShareModal}
                 className="text-zinc-400 hover:text-white"
               >
                 <CloseIcon className="w-5 h-5" />
@@ -1907,6 +2353,65 @@ export default function App() {
                 )}
               </div>
             </div>
+
+            {/* Download Reel with Flosta Watermark (Instagram / TikTok Style) */}
+            {sharePostTarget.type === 'reel' && sharePostTarget.mediaUrl && (
+              <div className="p-2.5 rounded-2xl bg-gradient-to-l from-[#0095F6]/15 via-fuchsia-500/10 to-zinc-900 border border-[#0095F6]/30 space-y-2">
+                {reelDownloadState.active ? (
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-semibold text-sky-300 truncate">
+                        {reelDownloadState.label}
+                      </span>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="font-mono-num text-[11px] font-bold text-white">
+                          {reelDownloadState.progress}%
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => reelDownloadAbortRef.current?.abort()}
+                          className="px-2 py-0.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-[11px] text-zinc-200"
+                        >
+                          إلغاء
+                        </button>
+                      </div>
+                    </div>
+                    <div className="w-full h-2 rounded-full bg-zinc-800 overflow-hidden">
+                      <div
+                        className="h-full bg-gradient-to-r from-[#0095F6] via-fuchsia-500 to-amber-400 transition-all duration-150"
+                        style={{ width: `${Math.max(4, reelDownloadState.progress)}%` }}
+                      />
+                    </div>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleDownloadSharedReel}
+                    className="w-full flex items-center justify-between gap-3 px-2 py-1 text-right group"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="w-9 h-9 rounded-xl bg-gradient-to-tr from-[#0095F6] via-fuchsia-500 to-amber-500 flex items-center justify-center text-white shadow-md shrink-0">
+                        <DownloadIcon className="w-4 h-4" />
+                      </div>
+                      <div className="min-w-0">
+                        <p className="text-xs font-bold text-white group-hover:text-sky-300 transition-colors">
+                          تنزيل الريلز على جهازك
+                        </p>
+                        <p className="text-[11px] text-zinc-400 truncate">
+                          يُحفظ الفيديو مع شعار فلوستا و{' '}
+                          <span dir="ltr" className="text-sky-300">
+                            @{sharePostTarget.authorUsername || 'flosta'}
+                          </span>
+                        </p>
+                      </div>
+                    </div>
+                    <span className="px-2.5 py-1 rounded-lg bg-[#0095F6] group-hover:bg-[#1877F2] text-[11px] font-bold text-white shrink-0 transition-colors">
+                      تنزيل
+                    </span>
+                  </button>
+                )}
+              </div>
+            )}
 
             <input
               type="text"
@@ -2046,6 +2551,7 @@ export default function App() {
             setSwitchPrefillIdentifier('');
           }}
           onSuccess={handleAuthSuccess}
+          onQuickSwitch={handleSwitchAccount}
           savedAccounts={savedAccounts}
         />
       )}
@@ -2074,3 +2580,44 @@ export default function App() {
     </div>
   );
 }
+
+interface AppPullToRefreshMainProps {
+  enabled: boolean;
+  activeTab: NavTab;
+  onRefresh: () => Promise<void> | void;
+  children: React.ReactNode;
+}
+
+const AppPullToRefreshMain: React.FC<AppPullToRefreshMainProps> = ({
+  enabled,
+  activeTab,
+  onRefresh,
+  children,
+}) => {
+  const { pullDistance, refreshing } = usePullToRefresh({
+    enabled,
+    onRefresh,
+  });
+
+  const shiftY = refreshing ? 34 : Math.min(48, Math.round(pullDistance * 0.45));
+
+  return (
+    <main className="flex-1 relative">
+      <PullToRefreshIndicator
+        pullDistance={pullDistance}
+        refreshing={refreshing}
+        positioning="fixed"
+        topOffsetClass={activeTab === 'home' ? 'top-14 lg:top-4' : 'top-3'}
+      />
+      <div
+        style={{
+          transform: shiftY > 0 && enabled ? `translateY(${shiftY}px)` : undefined,
+          transition: pullDistance === 0 ? 'transform 180ms ease-out' : undefined,
+        }}
+      >
+        {children}
+      </div>
+    </main>
+  );
+};
+

@@ -1,8 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useBackHandler } from '../lib/backStack';
 import { getAuthHeaders } from '../lib/authSession';
 import { uploadDataUrlToCloudinary, uploadToCloudinary } from '../lib/cloudinary';
 import {
   db,
+  get,
   getChatId,
   OFFICIAL_IDS,
   onValue,
@@ -12,6 +14,7 @@ import {
   set,
   update,
 } from '../lib/firebase';
+import { generateBuiltInFlostaAiReply } from '../lib/smartFlostaResponder';
 import { isSafeUploadFile, sanitizeMediaUrl } from '../lib/urlSafety';
 import { sendPushNotification } from '../services/notifications';
 import {
@@ -33,6 +36,7 @@ import {
   SparkIcon,
   VideoCallIcon,
 } from './Icons';
+import { PullToRefreshIndicator, usePullToRefresh } from './PullToRefresh';
 import { ReportTarget } from './ReportModal';
 import {
   applyMentionReplacement,
@@ -54,6 +58,7 @@ interface ChatViewProps {
   onOpenPost?: (postId: string, type: 'post' | 'reel' | 'live') => void;
   onToggleBlockUser: (targetUserId: string) => Promise<void> | void;
   onOpenReport: (target: ReportTarget) => void;
+  onRefreshGlobal?: () => Promise<void> | void;
 }
 
 interface RawChatThread {
@@ -237,6 +242,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   onOpenPost,
   onToggleBlockUser,
   onOpenReport,
+  onRefreshGlobal,
 }) => {
   const [sidebarTab, setSidebarTab] = useState<'chats' | 'requests' | 'calls'>('chats');
   const [contactSearch, setContactSearch] = useState('');
@@ -304,12 +310,22 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const audioChunksRef = useRef<Blob[]>([]);
   const recordTimerRef = useRef<number | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const sidebarScrollRef = useRef<HTMLDivElement | null>(null);
+  const threadScrollRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (initialPartnerId !== undefined && initialPartnerId !== null) {
       setActiveTarget({ kind: 'dm', id: initialPartnerId });
     }
   }, [initialPartnerId]);
+
+  useBackHandler(Boolean(activeTarget), () => setActiveTarget(null));
+  useBackHandler(chatInfoOpen, () => setChatInfoOpen(false));
+  useBackHandler(appearanceSheetOpen, () => setAppearanceSheetOpen(false));
+  useBackHandler(createGroupOpen, () => setCreateGroupOpen(false));
+  useBackHandler(Boolean(activeViewOnceMsg), () => setActiveViewOnceMsg(null));
+  useBackHandler(Boolean(pendingMediaDraft), () => setPendingMediaDraft(null));
+  useBackHandler(Boolean(actionMsg), () => setActionMsg(null));
 
   // Listen to global chats & groups metadata in RTDB for Message Requests & Private Groups
   useEffect(() => {
@@ -359,6 +375,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         (u) =>
           u.id !== currentUser.id &&
           !u.isBanned &&
+          !u.isVirtualFan &&
           (!currentUser.blockedIds?.[u.id] || u.id === partnerId) &&
           !u.blockedIds?.[currentUser.id]
       ),
@@ -432,6 +449,54 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
     return `groups/${activeTarget.id}`;
   }, [activeTarget, currentUser.id]);
+
+  const handleRefreshChats = async () => {
+    const tasks: Promise<unknown>[] = [
+      get(ref(db, 'chats')).then((snap) => {
+        setChatsMap((snap.val() || {}) as Record<string, RawChatThread>);
+      }),
+      get(ref(db, 'groups')).then((snap) => {
+        setGroupsMap((snap.val() || {}) as Record<string, GroupChat>);
+      }),
+    ];
+    if (threadBasePath) {
+      tasks.push(
+        get(ref(db, `${threadBasePath}/messages`)).then((snap) => {
+          const val = (snap.val() || {}) as Record<string, ChatMessage>;
+          const sorted = Object.values(val)
+            .filter((m) => !m.deletedFor?.[currentUser.id])
+            .sort((a, b) => a.createdAt - b.createdAt);
+          setMessages(sorted);
+        })
+      );
+    }
+    if (onRefreshGlobal) {
+      tasks.push(Promise.resolve(onRefreshGlobal()));
+    }
+    await Promise.allSettled(tasks);
+  };
+
+  const sidebarPtr = usePullToRefresh({
+    containerRef: sidebarScrollRef,
+    enabled: !createGroupOpen && !activeViewOnceMsg && !pendingMediaDraft,
+    attachKey: `${sidebarTab}-${Boolean(partner || activeGroup)}`,
+    onRefresh: handleRefreshChats,
+  });
+
+  const threadPtr = usePullToRefresh({
+    containerRef: threadScrollRef,
+    enabled: Boolean(
+      (partner || activeGroup) &&
+        !chatInfoOpen &&
+        !appearanceSheetOpen &&
+        !createGroupOpen &&
+        !activeViewOnceMsg &&
+        !pendingMediaDraft &&
+        !actionMsg
+    ),
+    attachKey: `${threadBasePath || 'none'}-${chatInfoOpen}`,
+    onRefresh: handleRefreshChats,
+  });
 
   // Subscribe to messages, theme, and mute status for active thread
   useEffect(() => {
@@ -631,8 +696,13 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
     if (isAiPartner && partner) {
       setAiThinking(true);
+      const chatId = getChatId(currentUser.id, partner.id);
+      const builtInFallback = generateBuiltInFlostaAiReply({
+        message: trimmed,
+        userName: currentUser.fullName,
+      });
+
       try {
-        const chatId = getChatId(currentUser.id, partner.id);
         const history = messages.slice(-6).map((m) => ({
           role: m.senderId === currentUser.id ? 'user' : 'model',
           text: m.text || '',
@@ -642,6 +712,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
           method: 'POST',
           headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({
+            userId: currentUser.id,
             message: trimmed,
             history,
             userName: currentUser.fullName,
@@ -649,11 +720,13 @@ export const ChatView: React.FC<ChatViewProps> = ({
           }),
         });
         const rawText = await res.text();
-        let data: { reply?: string; error?: string; imageSvg?: string } = {};
-        try {
-          data = JSON.parse(rawText);
-        } catch {
-          data = { error: 'تعذر قراءة رد الخادم، حاول مجدداً.' };
+        let data: { reply?: string; imageSvg?: string } = {};
+        if (res.ok) {
+          try {
+            data = JSON.parse(rawText);
+          } catch {
+            data = {};
+          }
         }
         const aiMsgRef = push(ref(db, `chats/${chatId}/messages`));
 
@@ -672,18 +745,17 @@ export const ChatView: React.FC<ChatViewProps> = ({
         const aiReply: ChatMessage = {
           id: aiMsgRef.key || String(Date.now()),
           senderId: partner.id,
-          text: data.reply || data.error || 'حاول مرة أخرى لاحقاً.',
+          text: data.reply?.trim() || builtInFallback.reply,
           ...(imageUrl ? { imageUrl } : {}),
           createdAt: Date.now(),
         };
         await set(aiMsgRef, aiReply);
       } catch {
-        const chatId = getChatId(currentUser.id, partner.id);
         const aiMsgRef = push(ref(db, `chats/${chatId}/messages`));
         await set(aiMsgRef, {
           id: aiMsgRef.key || String(Date.now()),
           senderId: partner.id,
-          text: 'تعذر الوصول إلى خادم Flosta AI حالياً.',
+          text: builtInFallback.reply,
           createdAt: Date.now(),
         });
       } finally {
@@ -1149,8 +1221,14 @@ export const ChatView: React.FC<ChatViewProps> = ({
       <aside
         className={`${
           hasActiveConversation ? 'hidden sm:flex' : 'flex'
-        } w-full sm:w-80 lg:w-96 flex-col border-l border-zinc-900 bg-zinc-950 h-full`}
+        } relative w-full sm:w-80 lg:w-96 flex-col border-l border-zinc-900 bg-zinc-950 h-full`}
       >
+        <PullToRefreshIndicator
+          pullDistance={sidebarPtr.pullDistance}
+          refreshing={sidebarPtr.refreshing}
+          positioning="absolute"
+          topOffsetClass="top-28"
+        />
         <div className="px-4 py-3.5 border-b border-zinc-900 flex items-center justify-between gap-2">
           <h2 className="text-base font-display font-bold text-white">المحادثات</h2>
           <div className="flex items-center gap-1.5">
@@ -1238,7 +1316,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
           </button>
         )}
 
-        <div className="flex-1 overflow-y-auto divide-y divide-zinc-900/60 mt-1">
+        <div ref={sidebarScrollRef} className="flex-1 overflow-y-auto divide-y divide-zinc-900/60 mt-1">
           {sidebarTab === 'chats' && (
             <>
               {/* Active Private Groups */}
@@ -2052,7 +2130,13 @@ export const ChatView: React.FC<ChatViewProps> = ({
               )}
 
               {/* Messages Thread */}
-              <div className="relative z-10 flex-1 overflow-y-auto p-4 space-y-3">
+              <PullToRefreshIndicator
+                pullDistance={threadPtr.pullDistance}
+                refreshing={threadPtr.refreshing}
+                positioning="absolute"
+                topOffsetClass="top-16"
+              />
+              <div ref={threadScrollRef} className="relative z-10 flex-1 overflow-y-auto p-4 space-y-3">
                 {messages.length === 0 && (
                   <div className="py-16 text-center max-w-xs mx-auto space-y-2">
                     <Avatar

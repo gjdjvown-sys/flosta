@@ -25,3 +25,17 @@ export const FORBIDDEN_VERIFICATION_WORDS = [
 ];
 
 export const REELS_AD_INTERVAL = 3;
+
+export const WATCH_AD_REWARD_POINTS = 20;
+export const WATCH_AD_SECONDS = 5;
+export const DAILY_REELS_TARGET = 3;
+export const DAILY_REELS_REWARD_POINTS = 20;
+export const REEL_VIEWS_MILESTONE = 1000;
+export const REEL_VIEWS_REWARD_POINTS = 1000;
+export const REFERRAL_REWARD_POINTS = 500;
+
+export const POINTS_PER_HALF_DOLLAR = 50_000;
+export const HALF_DOLLAR_USD = 0.5;
+export const MIN_WITHDRAW_USD = 0.5;
+export const SHAMCASH_METHOD_NAME = 'شام كاش (Sham Cash)';
+

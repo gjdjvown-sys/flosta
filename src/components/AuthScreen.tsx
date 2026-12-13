@@ -1,13 +1,16 @@
 import React, { useEffect, useState } from 'react';
 import { setAuthSessionToken } from '../lib/authSession';
+import { REFERRAL_REWARD_POINTS } from '../lib/constants';
 import {
   ASSET_IMAGES,
   db,
+  encodeUsernameKey,
   get,
   isOfficialReservedHandle,
   normalizeUsername,
   OFFICIAL_IDS,
   ref,
+  runTransaction,
   update,
 } from '../lib/firebase';
 import { FlostaUser, SavedSession } from '../types';
@@ -16,6 +19,7 @@ import { CloseIcon, FlostaBrandMark } from './Icons';
 
 interface AuthScreenProps {
   onSuccess: (user: FlostaUser, sessionToken?: string) => void;
+  onQuickSwitch?: (userId: string) => void;
   savedAccounts: SavedSession[];
   initialIdentifier?: string;
   isModal?: boolean;
@@ -38,6 +42,7 @@ export function normalizePhone(raw: string): string {
 
 export const AuthScreen: React.FC<AuthScreenProps> = ({
   onSuccess,
+  onQuickSwitch,
   savedAccounts,
   initialIdentifier = '',
   isModal = false,
@@ -75,14 +80,24 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     }
   }, [initialIdentifier]);
 
+  useEffect(() => {
+    if (typeof window === 'undefined' || initialIdentifier) return;
+    const params = new URLSearchParams(window.location.search);
+    const refParam = (params.get('ref') || '').trim();
+    if (refParam) {
+      setInviteCode(refParam.toUpperCase());
+      setMode('signup');
+    }
+  }, [initialIdentifier]);
+
   const isUsernameTakenOrSimilar = async (clean: string): Promise<boolean> => {
     if (isOfficialReservedHandle(clean)) return true;
-    const exactSnap = await get(ref(db, `usernames/${clean}`));
+    const exactSnap = await get(ref(db, `usernames/${encodeUsernameKey(clean)}`));
     if (exactSnap.exists()) return true;
     const allSnap = await get(ref(db, 'usernames'));
     const allKeys = Object.keys((allSnap.val() || {}) as Record<string, string>);
-    const canonical = clean.replace(/[._]/g, '');
-    return allKeys.some((k) => k.toLowerCase().replace(/[._]/g, '') === canonical);
+    const canonical = clean.replace(/[._,]/g, '');
+    return allKeys.some((k) => k.toLowerCase().replace(/[._,]/g, '') === canonical);
   };
 
   const checkUsernameAvailability = async (raw: string) => {
@@ -116,7 +131,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
     const cleanUser = normalizeUsername(trimmed);
     if (cleanUser.length >= 3) {
-      const snap = await get(ref(db, `usernames/${cleanUser}`));
+      const snap = await get(ref(db, `usernames/${encodeUsernameKey(cleanUser)}`));
       if (snap.exists()) return snap.val() as string;
     }
 
@@ -323,13 +338,16 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           const allUsersSnap = await get(ref(db, 'users'));
           const allUsers = (allUsersSnap.val() || {}) as Record<string, FlostaUser>;
           const inviter = Object.values(allUsers).find(
-            (u) => (u.inviteCode || '').toUpperCase() === trimmedInvite
+            (u) =>
+              (u.inviteCode || '').toUpperCase() === trimmedInvite ||
+              u.id.toUpperCase() === trimmedInvite
           );
           if (inviter) {
             invitedById = inviter.id;
-            await update(ref(db, `users/${inviter.id}`), {
-              points: (inviter.points || 0) + 50,
-            });
+            await runTransaction(
+              ref(db, `users/${inviter.id}/points`),
+              (pts) => (pts || 0) + REFERRAL_REWARD_POINTS
+            );
           }
         }
 
@@ -361,7 +379,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
         const updates: Record<string, unknown> = {
           [`users/${userId}`]: newUser,
-          [`usernames/${cleanUsername}`]: userId,
+          [`usernames/${encodeUsernameKey(cleanUsername)}`]: userId,
         };
         if (cleanEmail) {
           updates[`recoveryContacts/${encodeContactKey(cleanEmail)}`] = userId;
@@ -898,18 +916,21 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
         {savedAccounts.length > 0 && !pendingOfficialUser && (
           <div className="mt-6 pt-5 border-t border-zinc-800/80">
-            <p className="text-xs text-zinc-400 mb-3">الحسابات المسجلة على هذا الجهاز (يتطلب إدخال كلمة المرور)</p>
+            <p className="text-xs text-zinc-400 mb-3">الحسابات المحفوظة على هذا الجهاز (دخول سريع بلمسة واحدة)</p>
             <div className="space-y-2">
               {savedAccounts.map((acc) => (
                 <button
                   key={acc.id}
                   type="button"
                   onClick={() => {
+                    if (onQuickSwitch) {
+                      onQuickSwitch(acc.id);
+                      return;
+                    }
                     setMode('login');
                     setLoginIdentifier(`@${acc.username}`);
                     setPassword('');
                     setError('');
-                    setSuccessMsg('أدخل كلمة المرور للمتابعة بهذا الحساب.');
                   }}
                   className="w-full flex items-center justify-between p-2.5 rounded-xl bg-zinc-900/70 hover:bg-zinc-900 border border-zinc-800/80 transition-colors"
                 >
@@ -920,7 +941,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                       <p className="text-[11px] text-zinc-400 truncate" dir="ltr">@{acc.username}</p>
                     </div>
                   </div>
-                  <span className="text-xs font-semibold text-[#0095F6] shrink-0">تعبئة الدخول</span>
+                  <span className="text-xs font-semibold text-[#0095F6] shrink-0">دخول سريع</span>
                 </button>
               ))}
             </div>

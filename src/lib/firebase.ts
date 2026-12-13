@@ -11,6 +11,7 @@ import {
   onChildAdded,
   runTransaction,
 } from 'firebase/database';
+import { getAuth, setPersistence, browserLocalPersistence } from 'firebase/auth';
 import { getMessaging, getToken, onMessage, isSupported, Messaging } from 'firebase/messaging';
 import { FlostaUser, PostItem, StoryItem } from '../types';
 
@@ -29,6 +30,19 @@ const firebaseConfig = {
 const app: FirebaseApp = getApps().length ? getApps()[0] : initializeApp(firebaseConfig);
 export const db = getDatabase(app);
 
+export const auth = firebaseConfig.apiKey ? getAuth(app) : null;
+if (auth && typeof window !== 'undefined') {
+  setPersistence(auth, browserLocalPersistence).catch(() => undefined);
+}
+
+export function getTodayDayKey(ts = Date.now()): string {
+  const d = new Date(ts);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
 export { ref, set, get, push, update, remove, onValue, onChildAdded, runTransaction };
 
 export function getChatId(userIdA: string, userIdB: string): string {
@@ -37,6 +51,11 @@ export function getChatId(userIdA: string, userIdB: string): string {
 
 export function normalizeUsername(raw: string): string {
   return raw.trim().replace(/^@+/, '').toLowerCase().replace(/[^a-z0-9._]/g, '');
+}
+
+// Firebase RTDB keys forbid '.', '#', '$', '/', '[', ']'
+export function encodeUsernameKey(raw: string): string {
+  return normalizeUsername(raw).replace(/\./g, ',');
 }
 
 export function formatCompactNumber(num: number): string {
@@ -90,61 +109,107 @@ export const ASSET_IMAGES = {
 };
 
 export const BOOSTED_CREATOR_HANDLE = 'dbjshvs';
+export const FIRST_REELS_BOOST_LIMIT = 500;
+export const MIN_BOOSTED_REEL_LIKES = 18_000;
+
+export const VIRTUAL_FAN_PROFILES: Array<{
+  id: string;
+  username: string;
+  fullName: string;
+  bio: string;
+  followersCount: number;
+  verified?: boolean;
+}> = [
+  { id: 'fan_acc_1', username: 'sara.ahmad98', fullName: 'سارة الأحمد', bio: 'مصورة وصانعة محتوى ✨', followersCount: 1420 },
+  { id: 'fan_acc_2', username: 'khaled_otb', fullName: 'خالد العتيبي', bio: 'عاشق السفر والمونتاج 🎬', followersCount: 2890 },
+  { id: 'fan_acc_3', username: 'youssef.shami', fullName: 'يوسف الشامي', bio: 'يوميات وإبداع على فلوستا 🔥', followersCount: 940 },
+  { id: 'fan_acc_4', username: 'noor.alhuda', fullName: 'نور الهدى', bio: 'فن وتصوير وأفكار جديدة 🌸', followersCount: 3150, verified: true },
+  { id: 'fan_acc_5', username: 'rami_halabi', fullName: 'رامي الحلبي', bio: 'صانع ريلز وموسيقى 🎵', followersCount: 780 },
+  { id: 'fan_acc_6', username: 'reem.aldossari', fullName: 'ريم الدوسري', bio: 'أهلاً بكم في عالمي البسيط ✨', followersCount: 1650 },
+  { id: 'fan_acc_7', username: 'omar_mansour', fullName: 'عمر المنصور', bio: 'مبدع محتوى تقني ومرئي 📱', followersCount: 4120 },
+  { id: 'fan_acc_8', username: 'tala.hassan7', fullName: 'تالا حسن', bio: 'حياة، قهوة، ولحظات جميلة ☕', followersCount: 620 },
+  { id: 'fan_acc_9', username: 'ahmad_zhr', fullName: 'أحمد الزهراني', bio: 'متابع لأجمل المبدعين في فلوستا 🙌', followersCount: 1180 },
+  { id: 'fan_acc_10', username: 'layan.omari', fullName: 'ليان العمري', bio: 'تصميم وإلهام كل يوم 🎨', followersCount: 2340 },
+  { id: 'fan_acc_11', username: 'mazen_khatib', fullName: 'مازن الخطيب', bio: 'تحديات ومقاطع قصيرة ⚡', followersCount: 890 },
+  { id: 'fan_acc_12', username: 'jana.saeed', fullName: 'جنى السعيد', bio: 'أشارككم طاقتي الإيجابية 💫', followersCount: 1970 },
+  { id: 'fan_acc_13', username: 'faisal_qahtani', fullName: 'فيصل القحطاني', bio: 'دعم المواهب الصاعدة دائماً 👏', followersCount: 3560 },
+  { id: 'fan_acc_14', username: 'dana.nasser', fullName: 'دانا ناصر', bio: 'ذوق وإبداع في كل لقطة 🌟', followersCount: 1290 },
+  { id: 'fan_acc_15', username: 'kareem.masri', fullName: 'كريم المصري', bio: 'صوت وصورة بجودة عالية 🎥', followersCount: 2740 },
+  { id: 'fan_acc_16', username: 'malak_salem', fullName: 'ملاك السالم', bio: 'ابتسم فالحياة أجمل هنا ❤️', followersCount: 840 },
+  { id: 'fan_acc_17', username: 'zaid.baghdadi', fullName: 'زيد البغدادي', bio: 'نشر الفرح والتشجيع للجميع 🚀', followersCount: 1530 },
+  { id: 'fan_acc_18', username: 'shahad_harbi', fullName: 'شهد الحربي', bio: 'أحب المحتوى الراقي والملهم ✨', followersCount: 2110 },
+];
 
 const CREATOR_REEL_COMMENTS = [
-  'محتوى رهيب ومميز جداً 🔥👏',
-  'أبدعت والله، استمر بهالمستوى العالي! ✨',
-  'لقطة احترافية وتستحق التفاعل ❤️🔥',
-  'ما شاء الله فخم ومرتب جداً 🙌',
-  'من أقوى مقاطع الريلز اليوم في فلوستا 🚀',
-  'جمال الفكرة والتنفيذ، بانتظار القادم! 🌟',
-  'تصوير راقي جداً وممتع للمشاهدة 😍',
-  'تستاهل كل الدعم واللايكات 👏🔥',
+  'ما شاء الله مبدع والله، استمر بهالمستوى العالي! 🔥👏',
+  'أجمل ريلز شفته اليوم بدون مبالغة ❤️✨',
+  'تستاهل ملايين اللايكات والمشاهدات 🚀🙌',
+  'فنان بمعنى الكلمة، بانتظار المقطع الجاي 😍',
+  'المونتاج والتصوير رهيب جداً 🔥🔥',
+  'استمر يا بطل محتواك يفتح النفس 👏🌟',
+  'حبيت الفكرة جداً، برافو عليك 🙌✨',
+  'كل التوفيق إلك يا مبدع 💫❤️',
+  'لقطة احترافية وتستحق كل الدعم والتشجيع 🔥',
+  'الله يعطيك العافية شغل مرتب وفخم جداً 👌',
+  'من أقوى الحسابات الصاعدة في فلوستا حالياً 🚀✨',
+  'أبدعت والله، دائماً مقاطعك مميزة وملهمة 😍👏',
+  'تفاعل مستحق من القلب، واصل ولا تتوقف ❤️🔥',
+  'ذوق رفيع واختيار موفق للمحتوى 🌟',
+  'حفظت المقطع بالمفضلة من جماله 😍🙌',
+  'محتوى راقي ويستاهل الانتشار السريع 🔥✨',
+  'كل مقطع أحلى من اللي قبله، استمر! 👏❤️',
+  'طاقة إيجابية جميلة جداً في هذا الفيديو 💫🌸',
+  'تحية كبيرة لك على هذا الإبداع المتواصل 🙌🔥',
+  'واضح التعب والاحترافية، بالتوفيق الدائم 🚀👏',
+  'فخم بمعنى الكلمة! ننتظر جديدك يومياً ✨😍',
+  'ممتع جداً ومشجع، كفو عليك والله 🔥👌',
+  'أحلى لايك ومتابعة لأجمل مبدع في فلوستا ❤️🌟',
+  'جمال الفكرة والتنفيذ يبهر الجميع 👏✨',
 ];
 
 export function buildCreatorReelEngagement(reelOrdinal: number, baseTime = Date.now()): {
   likes: Record<string, boolean>;
+  baseLikesCount: number;
   viewsCount: number;
   sharesCount: number;
   comments: Record<string, import('../types').PostComment>;
   autoBoosted: true;
 } {
   const seed = Math.max(1, reelOrdinal);
-  const likeTotal = 195 + ((seed * 73) % 345);
-  const viewsCount = likeTotal * 7 + 320 + ((seed * 197) % 950);
-  const sharesCount = 16 + ((seed * 11) % 48);
+  const baseLikesCount = 18_250 + ((seed * 1_733) % 24_650);
+  const viewsCount = baseLikesCount * 4 + 3_500 + ((seed * 917) % 12_000);
+  const sharesCount = 240 + ((seed * 79) % 860);
 
-  const likes: Record<string, boolean> = {};
-  for (let i = 1; i <= likeTotal; i += 1) {
-    likes[`fan_flosta_${i}`] = true;
-  }
-  likes[OFFICIAL_IDS.TREASURY] = true;
-  likes[OFFICIAL_IDS.AI] = true;
-
-  const c1Id = `c_boost_${baseTime}_1`;
-  const c2Id = `c_boost_${baseTime}_2`;
-  const text1 = CREATOR_REEL_COMMENTS[(seed - 1) % CREATOR_REEL_COMMENTS.length];
-  const text2 = CREATOR_REEL_COMMENTS[(seed + 3) % CREATOR_REEL_COMMENTS.length];
-
-  const comments: Record<string, import('../types').PostComment> = {
-    [c1Id]: {
-      id: c1Id,
-      userId: OFFICIAL_IDS.AI,
-      text: text1,
-      likes: { [OFFICIAL_IDS.TREASURY]: true },
-      createdAt: baseTime + 1000,
-    },
-    [c2Id]: {
-      id: c2Id,
-      userId: OFFICIAL_IDS.TREASURY,
-      text: text2,
-      likes: { [OFFICIAL_IDS.AI]: true },
-      createdAt: baseTime + 2000,
-    },
+  const likes: Record<string, boolean> = {
+    [OFFICIAL_IDS.TREASURY]: true,
+    [OFFICIAL_IDS.AI]: true,
   };
+
+  const fanCountForComments = 5 + (seed % 4); // 5 to 8 encouraging comments per reel
+  const comments: Record<string, import('../types').PostComment> = {};
+  const fanTotal = VIRTUAL_FAN_PROFILES.length;
+  const msgTotal = CREATOR_REEL_COMMENTS.length;
+
+  for (let i = 0; i < fanCountForComments; i += 1) {
+    const fan = VIRTUAL_FAN_PROFILES[(seed * 5 + i * 3) % fanTotal];
+    const fanLiker = VIRTUAL_FAN_PROFILES[(seed * 7 + i * 2 + 1) % fanTotal];
+    const commentText = CREATOR_REEL_COMMENTS[(seed * 3 + i * 5) % msgTotal];
+    const commentId = `c_fan_${baseTime}_${seed}_${i + 1}`;
+    comments[commentId] = {
+      id: commentId,
+      userId: fan.id,
+      text: commentText,
+      likes: {
+        [fanLiker.id]: true,
+        ...(i % 2 === 0 ? { [OFFICIAL_IDS.TREASURY]: true } : {}),
+      },
+      createdAt: baseTime + (i + 1) * 42_000 + ((seed * 1300) % 19_000),
+    };
+  }
 
   return {
     likes,
+    baseLikesCount,
     viewsCount,
     sharesCount,
     comments,
@@ -235,9 +300,10 @@ export async function seedOfficialAccountsAndContent(): Promise<void> {
 
     const updates: Record<string, unknown> = {};
     for (const [id, userObj] of Object.entries(officialUsers)) {
+      const safeHandleKey = encodeUsernameKey(userObj.username);
       if (!existingUsers[id]) {
         updates[`users/${id}`] = userObj;
-        updates[`usernames/${userObj.username}`] = id;
+        updates[`usernames/${safeHandleKey}`] = id;
       } else {
         // Pin & protect official identity fields against external tampering
         updates[`users/${id}/id`] = id;
@@ -254,9 +320,33 @@ export async function seedOfficialAccountsAndContent(): Promise<void> {
         if ((existingUsers[id].followersCount || 0) < userObj.followersCount) {
           updates[`users/${id}/followersCount`] = userObj.followersCount;
         }
-        updates[`usernames/${userObj.username}`] = id;
+        updates[`usernames/${safeHandleKey}`] = id;
       }
     }
+
+    // Seed lightweight virtual encouraging fan accounts (for realistic community comments)
+    VIRTUAL_FAN_PROFILES.forEach((fan, idx) => {
+      if (!existingUsers[fan.id]) {
+        updates[`users/${fan.id}`] = {
+          id: fan.id,
+          username: fan.username,
+          fullName: fan.fullName,
+          bio: fan.bio,
+          avatar: '',
+          passwordHash: '',
+          verified: Boolean(fan.verified),
+          isVirtualFan: true,
+          followersCount: fan.followersCount,
+          followingIds: { [OFFICIAL_IDS.TREASURY]: true },
+          followerIds: {},
+          points: 0,
+          coins: 0,
+          usdBalance: 0,
+          createdAt: now - 86_400_000 * (20 - (idx % 14)),
+        } as FlostaUser;
+        updates[`usernames/${encodeUsernameKey(fan.username)}`] = fan.id;
+      }
+    });
 
     const postsSnap = await get(ref(db, 'posts'));
     if (!postsSnap.exists()) {
@@ -334,7 +424,7 @@ export async function seedOfficialAccountsAndContent(): Promise<void> {
     }
 
     // Ensure @dbjshvs has at least 1,000 followers
-    const boostedSnap = await get(ref(db, `usernames/${BOOSTED_CREATOR_HANDLE}`));
+    const boostedSnap = await get(ref(db, `usernames/${encodeUsernameKey(BOOSTED_CREATOR_HANDLE)}`));
     if (boostedSnap.exists()) {
       const boostedUid = String(boostedSnap.val() || '');
       const boostedUser = existingUsers[boostedUid] as FlostaUser | undefined;

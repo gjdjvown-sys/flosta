@@ -18,6 +18,7 @@ export interface FlostaUser {
   bannedAt?: number;
   bannedReason?: string;
   isOfficial?: boolean;
+  isVirtualFan?: boolean;
   officialRole?: OfficialRole;
   followersCount: number;
   initialFollowersBoosted?: boolean;
@@ -28,6 +29,13 @@ export interface FlostaUser {
   points: number;
   coins: number;
   usdBalance: number;
+  claimedViewMilestones?: number;
+  dailyReelTask?: {
+    dayKey: string;
+    rewarded?: boolean;
+    clawedBack?: boolean;
+    rewardedAt?: number;
+  };
   inviteCode?: string;
   invitedBy?: string;
   fcmToken?: string;
@@ -41,6 +49,32 @@ export interface SavedSession {
   fullName: string;
   avatar: string;
   verified: boolean;
+  sessionToken?: string;
+}
+
+export interface SupportMessage {
+  id: string;
+  senderRole: 'user' | 'ai' | 'admin';
+  senderName: string;
+  text: string;
+  createdAt: number;
+}
+
+export interface SupportTicket {
+  id: string;
+  userId: string;
+  username: string;
+  fullName: string;
+  avatar: string;
+  subject: string;
+  category: string;
+  priority: 'low' | 'normal' | 'high';
+  status: 'open' | 'ai_answered' | 'needs_admin' | 'resolved';
+  aiSummary: string;
+  adminNote?: string;
+  messages: Record<string, SupportMessage>;
+  createdAt: number;
+  updatedAt: number;
 }
 
 export interface StoryQuestionAnswer {
@@ -142,6 +176,7 @@ export interface PostItem {
   trimStart?: number;
   trimEnd?: number;
   likes: Record<string, boolean>;
+  baseLikesCount?: number;
   comments?: Record<string, PostComment>;
   sharesCount: number;
   viewsCount?: number;
