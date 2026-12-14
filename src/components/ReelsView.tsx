@@ -1,10 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
-  AI_CATEGORY_META,
-  AI_REEL_GRADIENTS,
-  aiReelAudioEngine,
-} from '../lib/aiReelsCatalog';
-import {
   getCloudinaryAudioUrl,
   getCloudinaryVideoPosterUrl,
   optimizeCloudinaryVideoUrl,
@@ -21,18 +16,15 @@ import {
 import { useAppPreferences } from '../lib/preferences';
 import { sanitizeExternalHref, sanitizeMediaUrl } from '../lib/urlSafety';
 import { useBackHandler } from '../lib/backStack';
-import { getAuthHeaders } from '../services/authSession';
-import { AiReelCategory, AiReelPayload, FlostaUser, PostItem, ReelSoundTrack } from '../types';
+import { FlostaUser, PostItem, ReelSoundTrack } from '../types';
 import { Avatar, UserNameBadge } from './Avatar';
 import {
   BookmarkIcon,
-  CloseIcon,
   CommentIcon,
   HeartIcon,
   LockIcon,
   MoreDotsIcon,
   ShareIcon,
-  SparkIcon,
 } from './Icons';
 import { PullToRefreshIndicator } from './PullToRefresh';
 import { ReportTarget } from './ReportModal';
@@ -54,15 +46,26 @@ interface ReelsViewProps {
   onDeleteReel?: (reel: PostItem) => void;
   onRecordView?: (reel: PostItem) => void;
   onUseSound?: (sound: ReelSoundTrack, targetKind: 'reel' | 'story') => void;
-  onPublishAiReel?: (payload: { aiReel: AiReelPayload; caption: string }) => Promise<string | null>;
   onRefresh?: () => Promise<void> | void;
 }
 
 type TimelineSlide =
-  | { kind: 'reel'; id: string; reel: PostItem }
-  | { kind: 'ad'; id: string };
+  | { kind: 'reel'; id: string; slideKey: string; reel: PostItem }
+  | { kind: 'ad'; id: string; slideKey: string };
 
-type CategoryFilter = 'all' | AiReelCategory;
+// Permutes real videos per cycle so the order refreshes upon reaching the end
+function getPermutedReels(baseList: PostItem[], cycle: number): PostItem[] {
+  if (baseList.length <= 1) return baseList;
+  if (cycle === 0) return baseList;
+  const shuffled = [...baseList];
+  let seed = (cycle * 9301 + 49297) % 233280;
+  for (let i = shuffled.length - 1; i > 0; i--) {
+    seed = (seed * 9301 + 49297) % 233280;
+    const j = Math.floor((seed / 233280) * (i + 1));
+    [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+  }
+  return shuffled;
+}
 
 export const ReelsView: React.FC<ReelsViewProps> = ({
   reels,
@@ -80,55 +83,69 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
   onDeleteReel,
   onRecordView,
   onUseSound,
-  onPublishAiReel,
   onRefresh,
 }) => {
   const { tr } = useAppPreferences();
   const [muted, setMuted] = useState(false);
-  const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>('all');
-  const [holdPausedReelId, setHoldPausedReelId] = useState<string | null>(null);
-  const [soundBadge, setSoundBadge] = useState<{ reelId: string; muted: boolean; key: number } | null>(
+  const [holdPausedSlideKey, setHoldPausedSlideKey] = useState<string | null>(null);
+  const [soundBadge, setSoundBadge] = useState<{ slideKey: string; muted: boolean; key: number } | null>(
     null
   );
   const [pullUiDistance, setPullUiDistance] = useState(0);
   const [ptrRefreshing, setPtrRefreshing] = useState(false);
   const [posterHiddenMap, setPosterHiddenMap] = useState<Record<string, boolean>>({});
-  const [heartPopId, setHeartPopId] = useState<string | null>(null);
+  const [heartPopKey, setHeartPopKey] = useState<string | null>(null);
   const [optionsReel, setOptionsReel] = useState<PostItem | null>(null);
   const [confirmDeleteReelId, setConfirmDeleteReelId] = useState<string | null>(null);
   const [soundSheetReel, setSoundSheetReel] = useState<PostItem | null>(null);
 
-  // Quick AI Reel Studio Drawer state
-  const [aiDrawerOpen, setAiDrawerOpen] = useState(false);
-  const [aiCategory, setAiCategory] = useState<AiReelCategory>('abu_sarhan');
-  const [aiTopic, setAiTopic] = useState('');
-  const [aiGenerating, setAiGenerating] = useState(false);
-  const [aiError, setAiError] = useState('');
+  // Number of cyclic rounds dynamically loaded (expands endlessly on scroll)
+  const [cyclesLoaded, setCyclesLoaded] = useState(3);
 
-  const filteredReels = useMemo(() => {
-    if (categoryFilter === 'all') return reels;
+  // Filter strictly for real video posts with valid media URLs
+  const realVideoReels = useMemo(() => {
     return reels.filter(
       (r) =>
-        r.id === initialReelId ||
-        r.aiReel?.category === categoryFilter ||
-        (categoryFilter === 'abu_sarhan' &&
-          (r.caption.includes('سرحان') || r.aiReel?.category === 'abu_sarhan')) ||
-        (categoryFilter === 'couples' &&
-          (r.caption.includes('زوج') || r.aiReel?.category === 'couples'))
+        r.mediaType === 'video' ||
+        (r.mediaUrl &&
+          (r.mediaUrl.endsWith('.mp4') ||
+            r.mediaUrl.endsWith('.webm') ||
+            r.mediaUrl.includes('/video/')))
     );
-  }, [reels, categoryFilter, initialReelId]);
+  }, [reels]);
 
-  // Build unified virtualized timeline (reels + sponsored ads every REELS_AD_INTERVAL)
+  // Reset cycles when reel source changes
+  useEffect(() => {
+    setCyclesLoaded(3);
+  }, [realVideoReels.length]);
+
+  // Unified virtualized timeline with endless cycle generation and sponsored ads
   const timelineSlides = useMemo<TimelineSlide[]>(() => {
+    if (realVideoReels.length === 0) return [];
     const out: TimelineSlide[] = [];
-    filteredReels.forEach((reel, index) => {
-      out.push({ kind: 'reel', id: reel.id, reel });
-      if ((index + 1) % REELS_AD_INTERVAL === 0) {
-        out.push({ kind: 'ad', id: `ad_after_${reel.id}_${index}` });
-      }
-    });
+    let reelCounter = 0;
+
+    for (let c = 0; c < cyclesLoaded; c++) {
+      const cycleReels = getPermutedReels(realVideoReels, c);
+      cycleReels.forEach((reel, idxInCycle) => {
+        reelCounter++;
+        out.push({
+          kind: 'reel',
+          id: reel.id,
+          slideKey: `${reel.id}__c${c}__${idxInCycle}`,
+          reel,
+        });
+        if (reelCounter % REELS_AD_INTERVAL === 0) {
+          out.push({
+            kind: 'ad',
+            id: `ad_c${c}_${idxInCycle}`,
+            slideKey: `ad_c${c}_${idxInCycle}`,
+          });
+        }
+      });
+    }
     return out;
-  }, [filteredReels]);
+  }, [realVideoReels, cyclesLoaded]);
 
   const [activeSlideIndex, setActiveSlideIndex] = useState(() => {
     if (!initialReelId) return 0;
@@ -148,7 +165,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
   const soundBadgeTimerRef = useRef<number | null>(null);
   const wheelLockUntilRef = useRef(0);
   const suppressNextTapRef = useRef(false);
-  const lastTapIdRef = useRef<string | null>(null);
+  const lastTapKeyRef = useRef<string | null>(null);
   const recordedViewsRef = useRef<Set<string>>(new Set());
 
   const swipeStateRef = useRef<{
@@ -164,7 +181,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
   } | null>(null);
 
   const pointerGestureRef = useRef<{
-    reelId: string;
+    slideKey: string;
     startX: number;
     startY: number;
     moved: boolean;
@@ -183,11 +200,8 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
   useBackHandler(Boolean(soundSheetReel), () => {
     setSoundSheetReel(null);
   });
-  useBackHandler(aiDrawerOpen, () => {
-    setAiDrawerOpen(false);
-  });
 
-  // Measure viewport height accurately for pixel-locked GPU translate3d snaps
+  // Measure viewport height accurately for GPU translate3d snaps
   useLayoutEffect(() => {
     const el = viewportRef.current;
     if (!el) return;
@@ -225,12 +239,23 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
   const goToSlide = useCallback(
     (nextIdx: number, animate = true) => {
       if (timelineSlides.length === 0) return;
+      if (nextIdx >= timelineSlides.length - 2) {
+        setCyclesLoaded((c) => c + 2);
+      }
       const clamped = Math.max(0, Math.min(timelineSlides.length - 1, nextIdx));
       setActiveSlideIndex(clamped);
       applyTrackOffset(clamped, animate);
     },
     [timelineSlides.length, applyTrackOffset]
   );
+
+  // Dynamically load more cycles when user scrolls within 3 slides of the end
+  useEffect(() => {
+    if (realVideoReels.length === 0) return;
+    if (activeSlideIndex >= timelineSlides.length - 3) {
+      setCyclesLoaded((c) => c + 2);
+    }
+  }, [activeSlideIndex, timelineSlides.length, realVideoReels.length]);
 
   // Sync track position whenever activeSlideIndex commits
   useLayoutEffect(() => {
@@ -239,7 +264,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
     }
   }, [activeSlideIndex, applyTrackOffset]);
 
-  // Keep activeSlideIndex clamped if list shrinks (e.g. filter or delete)
+  // Keep activeSlideIndex clamped if list shrinks
   useEffect(() => {
     if (timelineSlides.length === 0) {
       setActiveSlideIndex(0);
@@ -251,6 +276,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
   }, [timelineSlides.length, activeSlideIndex]);
 
   const activeSlide = timelineSlides[activeSlideIndex] || null;
+  const activeSlideKey = activeSlide?.slideKey || null;
   const activeReelObj = activeSlide?.kind === 'reel' ? activeSlide.reel : null;
   const activeReelId = activeReelObj?.id || null;
 
@@ -263,7 +289,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
     }
   }, [activeReelObj]);
 
-  // Listen for Reels scroll-to-top and single-back refresh events
+  // Listen for Reels scroll-to-top and refresh events
   const triggerRefresh = useCallback(() => {
     if (!onRefreshRef.current || ptrRefreshing) return;
     setPtrRefreshing(true);
@@ -291,10 +317,10 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
     };
   }, [goToSlide, triggerRefresh]);
 
-  // Keyboard ArrowUp / ArrowDown navigation for desktop & accessibility
+  // Keyboard ArrowUp / ArrowDown navigation
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (optionsReel || confirmDeleteReelId || soundSheetReel || aiDrawerOpen) return;
+      if (optionsReel || confirmDeleteReelId || soundSheetReel) return;
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -307,12 +333,15 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
         goToSlide(activeSlideIndex - 1, true);
       } else if (e.key === 'ArrowDown') {
         e.preventDefault();
+        if (activeSlideIndex >= timelineSlides.length - 1) {
+          setCyclesLoaded((c) => c + 2);
+        }
         goToSlide(activeSlideIndex + 1, true);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [activeSlideIndex, confirmDeleteReelId, optionsReel, soundSheetReel, aiDrawerOpen, goToSlide]);
+  }, [activeSlideIndex, confirmDeleteReelId, optionsReel, soundSheetReel, timelineSlides.length, goToSlide]);
 
   // Pause home feed videos on entry
   useEffect(() => {
@@ -336,28 +365,26 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
     applyTrackOffset(idx, false);
   }, [initialReelId, timelineSlides, applyTrackOffset]);
 
-  // Single-active media controller (Video + External Sound + Lightweight AI Reel Groove)
+  // Single-active video media controller
   const activeExternalAudioUrl = activeReelObj?.soundTrack?.sourceAudioUrl
     ? sanitizeMediaUrl(getCloudinaryAudioUrl(activeReelObj.soundTrack.sourceAudioUrl))
     : '';
 
   useEffect(() => {
-    const modalBlocking = Boolean(optionsReel || soundSheetReel || aiDrawerOpen);
+    const modalBlocking = Boolean(optionsReel || soundSheetReel);
     const refsMap = videoRefs.current;
 
-    Object.entries(refsMap).forEach(([rid, videoEl]) => {
+    Object.entries(refsMap).forEach(([key, videoEl]) => {
       if (!videoEl) return;
-      const reelItem = filteredReels.find((r) => r.id === rid);
-      const hasExternalSound = Boolean(reelItem?.soundTrack?.sourceAudioUrl);
-
-      if (rid !== activeReelId || modalBlocking) {
+      if (key !== activeSlideKey || modalBlocking) {
         videoEl.pause();
         videoEl.muted = true;
         return;
       }
 
+      const hasExternalSound = Boolean(activeReelObj?.soundTrack?.sourceAudioUrl);
       videoEl.muted = muted || hasExternalSound;
-      if (holdPausedReelId === rid) {
+      if (holdPausedSlideKey === key) {
         videoEl.pause();
       } else {
         const playPromise = videoEl.play();
@@ -378,7 +405,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
       if (
         !activeExternalAudioUrl ||
         modalBlocking ||
-        (activeReelId && holdPausedReelId === activeReelId)
+        (activeSlideKey && holdPausedSlideKey === activeSlideKey)
       ) {
         audioEl.pause();
       } else {
@@ -389,89 +416,47 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
         }
       }
     }
-
-    // AI Reel subtle Web Audio groove when active & unmuted
-    if (
-      activeReelObj?.mediaType === 'ai_reel' &&
-      activeReelObj.aiReel &&
-      !muted &&
-      !modalBlocking &&
-      holdPausedReelId !== activeReelObj.id &&
-      !activeExternalAudioUrl
-    ) {
-      aiReelAudioEngine.start(activeReelObj.aiReel.audioMood);
-    } else {
-      aiReelAudioEngine.stop();
-    }
   }, [
-    activeReelId,
+    activeSlideKey,
     activeReelObj,
     activeExternalAudioUrl,
     muted,
-    holdPausedReelId,
-    filteredReels,
+    holdPausedSlideKey,
     optionsReel,
     soundSheetReel,
-    aiDrawerOpen,
   ]);
 
-  useEffect(() => {
-    return () => {
-      aiReelAudioEngine.stop();
-      if (tapTimerRef.current !== null) window.clearTimeout(tapTimerRef.current);
-      if (holdTimerRef.current !== null) window.clearTimeout(holdTimerRef.current);
-      if (soundBadgeTimerRef.current !== null) window.clearTimeout(soundBadgeTimerRef.current);
-      if (soundAudioRef.current) {
-        soundAudioRef.current.pause();
-        soundAudioRef.current.muted = true;
-      }
-      Object.values(videoRefs.current).forEach((v) => {
-        if (v) {
-          v.pause();
-          v.muted = true;
-        }
-      });
-    };
-  }, []);
-
   const toggleMuteWithIndicator = useCallback(
-    (reel: PostItem) => {
+    (slideKey: string) => {
       const nextMuted = !muted;
       setMuted(nextMuted);
 
-      const hasExternal = Boolean(reel.soundTrack?.sourceAudioUrl);
-      const videoEl = videoRefs.current[reel.id];
+      const videoEl = videoRefs.current[slideKey];
       if (videoEl) {
-        videoEl.muted = nextMuted || hasExternal;
-        if (holdPausedReelId !== reel.id && videoEl.paused) {
+        videoEl.muted = nextMuted;
+        if (holdPausedSlideKey !== slideKey && videoEl.paused) {
           videoEl.play().catch(() => undefined);
         }
       }
+
       const audioEl = soundAudioRef.current;
-      if (audioEl && activeReelId === reel.id) {
+      if (audioEl && activeSlideKey === slideKey) {
         audioEl.muted = nextMuted;
-        if (holdPausedReelId !== reel.id && audioEl.paused) {
+        if (holdPausedSlideKey !== slideKey && audioEl.paused) {
           audioEl.play().catch(() => undefined);
-        }
-      }
-      if (reel.mediaType === 'ai_reel' && reel.aiReel) {
-        if (!nextMuted && holdPausedReelId !== reel.id) {
-          aiReelAudioEngine.start(reel.aiReel.audioMood);
-        } else {
-          aiReelAudioEngine.stop();
         }
       }
 
       if (soundBadgeTimerRef.current !== null) {
         window.clearTimeout(soundBadgeTimerRef.current);
       }
-      setSoundBadge({ reelId: reel.id, muted: nextMuted, key: Date.now() });
+      setSoundBadge({ slideKey, muted: nextMuted, key: Date.now() });
       soundBadgeTimerRef.current = window.setTimeout(() => {
         soundBadgeTimerRef.current = null;
         setSoundBadge(null);
       }, 950);
     },
-    [muted, activeReelId, holdPausedReelId]
+    [muted, activeSlideKey, holdPausedSlideKey]
   );
 
   const releaseHoldPause = useCallback(
@@ -484,15 +469,15 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
       pointerGestureRef.current = null;
       if (!gesture?.longPressed) return;
 
-      const rid = gesture.reelId;
-      setHoldPausedReelId((cur) => (cur === rid ? null : cur));
+      const key = gesture.slideKey;
+      setHoldPausedSlideKey((cur) => (cur === key ? null : cur));
       if (resumePlayback) {
-        const videoEl = videoRefs.current[rid];
-        if (videoEl && activeReelId === rid) {
+        const videoEl = videoRefs.current[key];
+        if (videoEl && activeSlideKey === key) {
           videoEl.play().catch(() => undefined);
         }
         const audioEl = soundAudioRef.current;
-        if (audioEl && activeReelId === rid) {
+        if (audioEl && activeSlideKey === key) {
           audioEl.play().catch(() => undefined);
         }
       }
@@ -500,31 +485,31 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
         suppressNextTapRef.current = false;
       }, 110);
     },
-    [activeReelId]
+    [activeSlideKey]
   );
 
-  const handleTap = (reel: PostItem) => {
+  const handleTap = (reel: PostItem, slideKey: string) => {
     if (suppressNextTapRef.current) {
       suppressNextTapRef.current = false;
       return;
     }
-    if (tapTimerRef.current !== null && lastTapIdRef.current === reel.id) {
+    if (tapTimerRef.current !== null && lastTapKeyRef.current === slideKey) {
       window.clearTimeout(tapTimerRef.current);
       tapTimerRef.current = null;
-      lastTapIdRef.current = null;
+      lastTapKeyRef.current = null;
       if (!reel.likes?.[currentUser.id]) {
         onToggleLike(reel);
       }
-      setHeartPopId(reel.id);
-      window.setTimeout(() => setHeartPopId(null), 820);
+      setHeartPopKey(slideKey);
+      window.setTimeout(() => setHeartPopKey(null), 820);
       return;
     }
 
-    lastTapIdRef.current = reel.id;
+    lastTapKeyRef.current = slideKey;
     tapTimerRef.current = window.setTimeout(() => {
       tapTimerRef.current = null;
-      lastTapIdRef.current = null;
-      toggleMuteWithIndicator(reel);
+      lastTapKeyRef.current = null;
+      toggleMuteWithIndicator(slideKey);
     }, 200);
   };
 
@@ -554,8 +539,8 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
 
   // GPU Touch Drag Engine (Zero React state re-renders during drag -> 60-120fps)
   const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (e.touches.length !== 1 || optionsReel || soundSheetReel || aiDrawerOpen) return;
-    if ((e.target as HTMLElement).closest('button, a, input, textarea, [data-reels-topbar="true"]')) {
+    if (e.touches.length !== 1 || optionsReel || soundSheetReel) return;
+    if ((e.target as HTMLElement).closest('button, a, input, textarea')) {
       return;
     }
     const t = e.touches[0];
@@ -578,6 +563,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
   const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
     const st = swipeStateRef.current;
     if (!st || !st.active || e.touches.length !== 1) return;
+
     const t = e.touches[0];
     const dx = t.clientX - st.startX;
     const dy = t.clientY - st.startY;
@@ -618,11 +604,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
     }
 
     st.isPullRefresh = false;
-    let effectiveDy = dy;
-    if (st.startIndex === timelineSlides.length - 1 && dy < 0) {
-      effectiveDy = dy * 0.25;
-    }
-    trackRef.current.style.transform = `translate3d(0, ${baseOffset + effectiveDy}px, 0)`;
+    trackRef.current.style.transform = `translate3d(0, ${baseOffset + dy}px, 0)`;
   };
 
   const handleTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
@@ -651,16 +633,20 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
 
     if (!st.isVerticalDrag) return;
 
-    if (
-      (dy <= -32 || (dy <= -14 && velocity <= -0.24)) &&
-      st.startIndex < timelineSlides.length - 1
-    ) {
-      goToSlide(st.startIndex + 1, true);
-    } else if (
-      (dy >= 32 || (dy >= 14 && velocity >= 0.24)) &&
-      st.startIndex > 0
-    ) {
-      goToSlide(st.startIndex - 1, true);
+    // Swipe down to next slide (infinite continuous scrolling)
+    if (dy <= -32 || (dy <= -14 && velocity <= -0.24)) {
+      if (st.startIndex >= timelineSlides.length - 1) {
+        setCyclesLoaded((c) => c + 2);
+        goToSlide(st.startIndex + 1, true);
+      } else {
+        goToSlide(st.startIndex + 1, true);
+      }
+    } else if (dy >= 32 || (dy >= 14 && velocity >= 0.24)) {
+      if (st.startIndex > 0) {
+        goToSlide(st.startIndex - 1, true);
+      } else {
+        applyTrackOffset(st.startIndex, true);
+      }
     } else {
       applyTrackOffset(st.startIndex, true);
     }
@@ -671,82 +657,19 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
   };
 
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    if (optionsReel || soundSheetReel || aiDrawerOpen) return;
+    if (optionsReel || soundSheetReel) return;
     if (Math.abs(e.deltaY) < 24) return;
     const now = performance.now();
     if (now < wheelLockUntilRef.current) return;
     wheelLockUntilRef.current = now + 220;
 
-    if (e.deltaY > 0 && activeSlideIndex < timelineSlides.length - 1) {
+    if (e.deltaY > 0) {
+      if (activeSlideIndex >= timelineSlides.length - 1) {
+        setCyclesLoaded((c) => c + 2);
+      }
       goToSlide(activeSlideIndex + 1, true);
     } else if (e.deltaY < 0 && activeSlideIndex > 0) {
       goToSlide(activeSlideIndex - 1, true);
-    }
-  };
-
-  const handleGenerateAiReelSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (aiGenerating) return;
-    setAiGenerating(true);
-    setAiError('');
-    try {
-      const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
-      const res = await fetch('/api/flosta-ai/reel', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          category: aiCategory,
-          topic: aiTopic.trim(),
-        }),
-      });
-      const data = (await res.json()) as {
-        speakerA?: string;
-        lineA?: string;
-        speakerB?: string;
-        lineB?: string;
-        punchline?: string;
-        emoji?: string;
-        caption?: string;
-      };
-      if (!data.lineA || !data.punchline) {
-        throw new Error('empty');
-      }
-      const meta = AI_CATEGORY_META[aiCategory];
-      const grads = AI_REEL_GRADIENTS[aiCategory];
-      const payload: AiReelPayload = {
-        category: aiCategory,
-        categoryAr: meta.ar,
-        categoryEn: meta.en,
-        speakerA: data.speakerA || '',
-        lineA: data.lineA,
-        speakerB: data.speakerB || '',
-        lineB: data.lineB || '',
-        punchline: data.punchline,
-        emoji: data.emoji || '😂',
-        gradient: grads[Math.floor(Math.random() * grads.length)],
-        audioMood: meta.mood,
-        isAiGenerated: true,
-      };
-      const caption = data.caption || `${data.punchline} #فلوستا`;
-      if (onPublishAiReel) {
-        const createdId = await onPublishAiReel({ aiReel: payload, caption });
-        setCategoryFilter('all');
-        setAiDrawerOpen(false);
-        setAiTopic('');
-        window.setTimeout(() => {
-          if (createdId) {
-            goToSlide(0, false);
-          }
-        }, 60);
-      } else {
-        setAiDrawerOpen(false);
-      }
-    } catch {
-      setAiError(
-        tr('تعذر توليد الريلز الآن، حاول مرة أخرى', 'Could not generate AI Reel right now')
-      );
-    } finally {
-      setAiGenerating(false);
     }
   };
 
@@ -778,67 +701,13 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
         topOffsetClass="top-4"
       />
 
-      {/* Sleek Top Category Filter & AI Reel Generator Bar */}
-      <div
-        data-reels-topbar="true"
-        className="absolute top-3 inset-x-3 sm:top-7 sm:inset-x-3 z-30 flex items-center justify-between gap-2 pointer-events-none"
-      >
-        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pointer-events-auto max-w-[calc(100%-115px)]">
-          {(
-            [
-              { id: 'all', label: tr('الكل', 'All') },
-              { id: 'abu_sarhan', label: tr('أبو سرحان', 'Abu Sarhan') },
-              { id: 'couples', label: tr('زوجين', 'Couples') },
-              { id: 'comedy', label: tr('مضحك', 'Comedy') },
-              { id: 'witty', label: tr('طرائف', 'Witty') },
-            ] as { id: CategoryFilter; label: string }[]
-          ).map((f) => {
-            const active = categoryFilter === f.id;
-            return (
-              <button
-                key={f.id}
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setCategoryFilter(f.id);
-                  goToSlide(0, false);
-                }}
-                className={`shrink-0 px-2.5 py-1 rounded-full text-[11px] font-bold backdrop-blur-md border transition-colors ${
-                  active
-                    ? 'bg-white text-black border-white shadow-md'
-                    : 'bg-black/45 text-white/90 border-white/15 hover:bg-black/65'
-                }`}
-              >
-                {f.label}
-              </button>
-            );
-          })}
-        </div>
-
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            setAiError('');
-            setAiDrawerOpen(true);
-          }}
-          className="pointer-events-auto shrink-0 px-2.5 py-1 rounded-full bg-gradient-to-l from-[#0095F6] to-fuchsia-600 hover:brightness-110 text-white text-[11px] font-bold flex items-center gap-1 shadow-lg border border-white/25 transition-all active:scale-95"
-        >
-          <SparkIcon className="w-3.5 h-3.5" />
-          <span>{tr('إنشاء AI', 'AI Reel')}</span>
-        </button>
-      </div>
-
       {timelineSlides.length === 0 ? (
         <div className="h-full w-full flex flex-col items-center justify-center text-center px-6 bg-black sm:rounded-2xl sm:border sm:border-zinc-800">
           <p className="text-base font-display font-bold text-white">
-            {tr('لا توجد مقاطع ريلز في هذا القسم', 'No reels in this category yet')}
+            {tr('لا توجد مقاطع ريلز حالياً', 'No video reels yet')}
           </p>
           <p className="text-xs text-zinc-400 mt-1.5">
-            {tr(
-              'جرّب التبديل إلى "الكل" أو أنشئ ريلز جديد بالذكاء الاصطناعي',
-              'Switch to All or generate a new AI comedy reel'
-            )}
+            {tr('انشر أول مقطع فيديو عبر زر الإضافة (+)', 'Post the first video reel via the (+) button')}
           </p>
         </div>
       ) : (
@@ -862,40 +731,15 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
               if (slide.kind === 'ad') {
                 return (
                   <div
-                    key={slide.id}
+                    key={slide.slideKey}
                     style={{ transform: `translate3d(0, ${slideIdx * 100}%, 0)` }}
-                    className="absolute inset-0 w-full h-full bg-gradient-to-b from-slate-950 via-[#091b33] to-black flex flex-col justify-between overflow-hidden"
+                    className="absolute inset-0 w-full h-full bg-gradient-to-b from-zinc-950 via-zinc-900 to-black flex flex-col justify-between overflow-hidden"
                   >
-                    <div className="absolute inset-0 pointer-events-none">
-                      <div className="absolute -top-24 -right-24 w-72 h-72 rounded-full bg-[#0095F6]/20 blur-3xl" />
-                      <div className="absolute bottom-24 -left-20 w-72 h-72 rounded-full bg-fuchsia-600/20 blur-3xl" />
-                    </div>
-
-                    <div className="relative z-10 p-4 pt-14 flex items-center justify-between">
-                      <span className="px-3 py-1 rounded-full bg-white/15 backdrop-blur-md border border-white/20 text-[11px] font-bold text-white">
-                        {tr('مموّل', 'Sponsored')}
+                    <div className="p-6 pt-16 flex items-center justify-between">
+                      <span className="text-xs font-mono font-bold uppercase tracking-widest px-2.5 py-1 rounded-full bg-white/10 text-white/90 border border-white/20">
+                        {tr('إعلان تجاري', 'Sponsored Ad')}
                       </span>
-                      <span className="text-[11px] text-zinc-400">
-                        {tr('إعلان فلوستا المدمج', 'Flosta Partner Ad')}
-                      </span>
-                    </div>
-
-                    <div className="relative z-10 px-6 text-center space-y-4">
-                      <div className="w-16 h-16 mx-auto rounded-2xl bg-gradient-to-tr from-[#0095F6] via-fuchsia-500 to-amber-500 flex items-center justify-center shadow-2xl">
-                        <span className="text-2xl font-display font-extrabold text-white">F</span>
-                      </div>
-                      <h3 className="text-xl font-display font-extrabold text-white leading-snug">
-                        {tr(
-                          'اكتشف عروض وخدمات شركاء فلوستا الحصرية',
-                          'Discover Exclusive Flosta Partner Offers'
-                        )}
-                      </h3>
-                      <p className="text-xs text-zinc-300 leading-relaxed max-w-xs mx-auto">
-                        {tr(
-                          'محتوى إعلاني برعاية شركاء المنصة — تصفح العروض المباشرة الآن واستمر في مشاهدة الريلز.',
-                          'Sponsored content from Flosta partners — check live offers and swipe up to continue watching Reels.'
-                        )}
-                      </p>
+                      <span className="text-xs text-zinc-400">#FlostaAds</span>
                     </div>
 
                     <div className="relative z-10 p-5 pt-16 bg-gradient-to-t from-black via-black/80 to-transparent space-y-3">
@@ -931,6 +775,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
               }
 
               const reel = slide.reel;
+              const slideKey = slide.slideKey;
               const isCurrentSlide = slideIdx === activeSlideIndex;
               const author = usersMap[reel.userId];
               const isLiked = Boolean(reel.likes?.[currentUser.id]);
@@ -940,7 +785,6 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
               const likesCount =
                 (reel.baseLikesCount || 0) + Object.keys(reel.likes || {}).length;
               const commentsCount = Object.keys(reel.comments || {}).length;
-              const isHeldPaused = holdPausedReelId === reel.id;
               const shouldPreloadVideo = Math.abs(slideIdx - activeSlideIndex) <= 1;
               const reelSound = getReelSoundInfo(reel);
               const hasExternalSound = Boolean(reel.soundTrack?.sourceAudioUrl);
@@ -953,15 +797,13 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
 
               return (
                 <div
-                  key={reel.id}
+                  key={slideKey}
                   style={{ transform: `translate3d(0, ${slideIdx * 100}%, 0)` }}
                   onContextMenu={(e) => e.preventDefault()}
                   onPointerDown={(e) => {
                     if (e.button !== 0 && e.pointerType === 'mouse') return;
                     if (
-                      (e.target as HTMLElement).closest(
-                        'button, a, input, textarea, [data-reels-topbar="true"]'
-                      )
+                      (e.target as HTMLElement).closest('button, a, input, textarea')
                     ) {
                       return;
                     }
@@ -969,7 +811,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                       window.clearTimeout(holdTimerRef.current);
                     }
                     pointerGestureRef.current = {
-                      reelId: reel.id,
+                      slideKey,
                       startX: e.clientX,
                       startY: e.clientY,
                       moved: false,
@@ -978,7 +820,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                     holdTimerRef.current = window.setTimeout(() => {
                       holdTimerRef.current = null;
                       const g = pointerGestureRef.current;
-                      if (!g || g.reelId !== reel.id || g.moved || swipeStateRef.current?.isVerticalDrag) {
+                      if (!g || g.slideKey !== slideKey || g.moved || swipeStateRef.current?.isVerticalDrag) {
                         return;
                       }
                       g.longPressed = true;
@@ -986,19 +828,19 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                       if (tapTimerRef.current !== null) {
                         window.clearTimeout(tapTimerRef.current);
                         tapTimerRef.current = null;
-                        lastTapIdRef.current = null;
+                        lastTapKeyRef.current = null;
                       }
-                      setHoldPausedReelId(reel.id);
-                      const videoEl = videoRefs.current[reel.id];
+                      setHoldPausedSlideKey(slideKey);
+                      const videoEl = videoRefs.current[slideKey];
                       if (videoEl) videoEl.pause();
-                      if (soundAudioRef.current && activeReelId === reel.id) {
+                      if (soundAudioRef.current && activeSlideKey === slideKey) {
                         soundAudioRef.current.pause();
                       }
                     }, 220);
                   }}
                   onPointerMove={(e) => {
                     const g = pointerGestureRef.current;
-                    if (!g || g.reelId !== reel.id) return;
+                    if (!g || g.slideKey !== slideKey) return;
                     const dx = Math.abs(e.clientX - g.startX);
                     const dy = Math.abs(e.clientY - g.startY);
                     if (dx > 8 || dy > 8) {
@@ -1014,140 +856,63 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                   }}
                   onPointerUp={() => releaseHoldPause(true)}
                   onPointerCancel={() => releaseHoldPause(true)}
-                  onClick={() => handleTap(reel)}
+                  onClick={() => handleTap(reel, slideKey)}
                   className="absolute inset-0 w-full h-full bg-black flex items-center justify-center overflow-hidden select-none cursor-pointer"
                 >
-                  {reel.mediaType === 'ai_reel' && reel.aiReel ? (
-                    /* Lightweight Animated AI Comedy Stage (0 KB video payload, 60fps GPU) */
-                    <div
-                      style={{ background: reel.aiReel.gradient }}
-                      className="relative w-full h-full flex flex-col items-center justify-center px-5 pb-28 pt-16 overflow-hidden"
-                    >
-                      {/* Ambient Animated Glow Orbs */}
-                      <div
-                        className="absolute -top-16 -start-16 w-64 h-64 rounded-full bg-white/10 blur-3xl animate-pulse pointer-events-none"
-                        style={{ animationPlayState: isHeldPaused ? 'paused' : 'running' }}
-                      />
-                      <div
-                        className="absolute bottom-20 -end-16 w-72 h-72 rounded-full bg-black/30 blur-3xl pointer-events-none"
-                      />
-
-                      {/* Floating Hero Emoji Backdrop */}
-                      <div className="mb-3 flex flex-col items-center gap-2">
-                        <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-black/40 backdrop-blur-md border border-white/20 text-[11px] font-bold text-white shadow">
-                          <SparkIcon className="w-3.5 h-3.5 text-amber-300" />
-                          <span>{tr('إنشاء الذكاء الاصطناعي', 'AI Comedy Reel')}</span>
-                          <span className="text-white/50">·</span>
-                          <span className="text-sky-300">
-                            {tr(reel.aiReel.categoryAr, reel.aiReel.categoryEn)}
-                          </span>
-                        </div>
-
-                        <div
-                          className={`text-5xl sm:text-6xl emoji-native drop-shadow-[0_8px_20px_rgba(0,0,0,0.45)] transition-transform duration-300 ${
-                            isCurrentSlide && !isHeldPaused ? 'scale-105' : 'scale-100'
-                          }`}
-                        >
-                          {reel.aiReel.emoji}
-                        </div>
-                      </div>
-
-                      {/* Dialogue Cards */}
-                      <div className="w-full max-w-[340px] space-y-2.5 z-10">
-                        <div className="rounded-2xl bg-black/45 backdrop-blur-md border border-white/15 p-3.5 shadow-xl">
-                          {reel.aiReel.speakerA && (
-                            <p className="text-[11px] font-bold text-amber-300 mb-1">
-                              {reel.aiReel.speakerA}
-                            </p>
-                          )}
-                          <p className="text-sm sm:text-[15px] font-bold text-white leading-relaxed emoji-native">
-                            {reel.aiReel.lineA}
-                          </p>
-                        </div>
-
-                        {reel.aiReel.lineB && (
-                          <div className="rounded-2xl bg-white/12 backdrop-blur-md border border-white/20 p-3.5 shadow-xl">
-                            {reel.aiReel.speakerB && (
-                              <p className="text-[11px] font-bold text-sky-300 mb-1">
-                                {reel.aiReel.speakerB}
-                              </p>
-                            )}
-                            <p className="text-sm sm:text-[15px] font-bold text-white leading-relaxed emoji-native">
-                              {reel.aiReel.lineB}
-                            </p>
-                          </div>
-                        )}
-
-                        {/* Punchline Highlight */}
-                        <div className="rounded-2xl bg-gradient-to-l from-amber-400/25 via-rose-500/25 to-sky-500/25 backdrop-blur-md border border-amber-300/40 px-4 py-3 shadow-2xl text-center">
-                          <p className="text-sm font-extrabold text-white leading-snug emoji-native drop-shadow">
-                            {reel.aiReel.punchline}
-                          </p>
-                        </div>
-                      </div>
-                    </div>
-                  ) : reel.mediaType === 'video' ? (
-                    <>
-                      {posterSrc && !posterHiddenMap[reel.id] && (
-                        <img
-                          src={posterSrc}
-                          alt=""
-                          aria-hidden="true"
-                          loading="eager"
-                          decoding="async"
-                          className="absolute inset-0 w-full h-full object-cover pointer-events-none"
-                        />
-                      )}
-                      <video
-                        ref={(el) => {
-                          videoRefs.current[reel.id] = el;
-                        }}
-                        src={videoSrc}
-                        poster={posterSrc || undefined}
-                        loop
-                        muted={!isCurrentSlide || muted || hasExternalSound}
-                        playsInline
-                        preload={isCurrentSlide || shouldPreloadVideo ? 'auto' : 'metadata'}
-                        onPlaying={() => {
-                          setPosterHiddenMap((prev) =>
-                            prev[reel.id] ? prev : { ...prev, [reel.id]: true }
-                          );
-                        }}
-                        onLoadedMetadata={(e) => {
-                          if (typeof reel.trimStart === 'number' && reel.trimStart > 0) {
-                            e.currentTarget.currentTime = reel.trimStart;
-                          }
-                        }}
-                        onTimeUpdate={(e) => {
-                          if (
-                            typeof reel.trimStart === 'number' &&
-                            typeof reel.trimEnd === 'number' &&
-                            reel.trimEnd > reel.trimStart
-                          ) {
-                            if (
-                              e.currentTarget.currentTime < reel.trimStart ||
-                              e.currentTarget.currentTime >= reel.trimEnd
-                            ) {
-                              e.currentTarget.currentTime = reel.trimStart;
-                            }
-                          }
-                        }}
-                        className="relative z-10 w-full h-full object-cover"
-                      />
-                    </>
-                  ) : (
+                  {/* Real Video Player */}
+                  {posterSrc && !posterHiddenMap[slideKey] && (
                     <img
-                      src={sanitizeMediaUrl(reel.mediaUrl)}
-                      alt={reel.caption}
-                      referrerPolicy="no-referrer"
+                      src={posterSrc}
+                      alt=""
+                      aria-hidden="true"
                       loading="eager"
                       decoding="async"
-                      className="w-full h-full object-cover"
+                      className="absolute inset-0 w-full h-full object-cover pointer-events-none"
                     />
                   )}
+                  <video
+                    ref={(el) => {
+                      if (el) {
+                        videoRefs.current[slideKey] = el;
+                      } else {
+                        delete videoRefs.current[slideKey];
+                      }
+                    }}
+                    src={videoSrc}
+                    poster={posterSrc || undefined}
+                    loop
+                    muted={!isCurrentSlide || muted || hasExternalSound}
+                    playsInline
+                    preload={isCurrentSlide || shouldPreloadVideo ? 'auto' : 'metadata'}
+                    onPlaying={() => {
+                      setPosterHiddenMap((prev) =>
+                        prev[slideKey] ? prev : { ...prev, [slideKey]: true }
+                      );
+                    }}
+                    onLoadedMetadata={(e) => {
+                      if (typeof reel.trimStart === 'number' && reel.trimStart > 0) {
+                        e.currentTarget.currentTime = reel.trimStart;
+                      }
+                    }}
+                    onTimeUpdate={(e) => {
+                      if (
+                        typeof reel.trimStart === 'number' &&
+                        typeof reel.trimEnd === 'number' &&
+                        reel.trimEnd > reel.trimStart
+                      ) {
+                        if (
+                          e.currentTarget.currentTime < reel.trimStart ||
+                          e.currentTarget.currentTime >= reel.trimEnd
+                        ) {
+                          e.currentTarget.currentTime = reel.trimStart;
+                        }
+                      }
+                    }}
+                    className="relative z-10 w-full h-full object-cover"
+                  />
 
                   {/* Center Sound Toggle Badge */}
-                  {soundBadge && soundBadge.reelId === reel.id && (
+                  {soundBadge && soundBadge.slideKey === slideKey && (
                     <div
                       key={soundBadge.key}
                       className="absolute inset-0 z-30 flex items-center justify-center pointer-events-none"
@@ -1166,13 +931,14 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                     </div>
                   )}
 
-                  {heartPopId === reel.id && (
+                  {/* Pop Heart Animation on Double Tap */}
+                  {heartPopKey === slideKey && (
                     <div className="absolute inset-0 z-30 flex items-center justify-center pointer-events-none">
                       <HeartIcon filled className="w-28 h-28 animate-heart-pop" />
                     </div>
                   )}
 
-                  {/* Unboxed Interaction Rail (No dark circle backdrop) */}
+                  {/* Side Interaction Rail (Clean, no dark circle background) */}
                   <div className="absolute left-3 bottom-20 z-20 flex flex-col items-center gap-3.5">
                     <button
                       type="button"
@@ -1262,7 +1028,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                       >
                         <div
                           className={`w-10 h-10 rounded-full p-[5px] bg-gradient-to-tr from-zinc-900 via-zinc-700 to-zinc-900 border-2 border-zinc-400/50 shadow-xl flex items-center justify-center ${
-                            isCurrentSlide && !isHeldPaused ? 'animate-[spin_6s_linear_infinite]' : ''
+                            isCurrentSlide && holdPausedSlideKey !== slideKey ? 'animate-[spin_6s_linear_infinite]' : ''
                           }`}
                         >
                           <div className="w-full h-full rounded-full overflow-hidden bg-black flex items-center justify-center">
@@ -1356,100 +1122,6 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
         </div>
       )}
 
-      {/* AI Reel Quick Generator Modal */}
-      {aiDrawerOpen && (
-        <div
-          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
-          onClick={() => setAiDrawerOpen(false)}
-        >
-          <form
-            onSubmit={handleGenerateAiReelSubmit}
-            onClick={(e) => e.stopPropagation()}
-            className="w-full sm:max-w-md bg-white dark:bg-zinc-950 border-t sm:border border-zinc-200 dark:border-zinc-800 rounded-t-3xl sm:rounded-2xl p-5 space-y-4 shadow-2xl"
-          >
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <span className="w-8 h-8 rounded-full bg-gradient-to-tr from-[#0095F6] to-fuchsia-600 text-white flex items-center justify-center">
-                  <SparkIcon className="w-4 h-4" />
-                </span>
-                <div>
-                  <h3 className="text-sm font-display font-bold text-zinc-900 dark:text-white">
-                    {tr('إنشاء ريلز كوميدي بالذكاء الاصطناعي', 'Create AI Comedy Reel')}
-                  </h3>
-                  <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                    {tr('خفيف وسريع ومضحك يُنشر فوراً باسمك', 'Lightweight, instant & funny reel posted as you')}
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setAiDrawerOpen(false)}
-                className="text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white"
-              >
-                <CloseIcon className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="grid grid-cols-2 gap-2">
-              {(
-                [
-                  { id: 'abu_sarhan', emoji: '🧔', label: tr('سوالف أبو سرحان', 'Abu Sarhan') },
-                  { id: 'couples', emoji: '💑', label: tr('مواقف زوجية', 'Couples') },
-                  { id: 'comedy', emoji: '🤣', label: tr('مواقف مضحكة', 'Daily Comedy') },
-                  { id: 'witty', emoji: '✨', label: tr('طرائف وحكم', 'Witty Humor') },
-                ] as { id: AiReelCategory; emoji: string; label: string }[]
-              ).map((cat) => (
-                <button
-                  key={cat.id}
-                  type="button"
-                  onClick={() => setAiCategory(cat.id)}
-                  className={`p-3 rounded-xl border text-start flex items-center gap-2.5 transition-colors ${
-                    aiCategory === cat.id
-                      ? 'bg-[#0095F6]/15 border-[#0095F6] text-zinc-900 dark:text-white'
-                      : 'bg-zinc-100 dark:bg-zinc-900 border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-300'
-                  }`}
-                >
-                  <span className="text-lg emoji-native">{cat.emoji}</span>
-                  <span className="text-xs font-bold">{cat.label}</span>
-                </button>
-              ))}
-            </div>
-
-            <div>
-              <label className="block text-xs text-zinc-500 dark:text-zinc-400 mb-1.5">
-                {tr('فكرة أو موضوع السالفة (اختياري)', 'Topic or idea (optional)')}
-              </label>
-              <input
-                type="text"
-                maxLength={120}
-                value={aiTopic}
-                onChange={(e) => setAiTopic(e.target.value)}
-                placeholder={tr(
-                  'مثال: القهوة، التسوق، العزيمة، السفر...',
-                  'e.g. Coffee, Shopping, Travel...'
-                )}
-                className="w-full h-11 px-3.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-xs text-zinc-900 dark:text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#0095F6]"
-              />
-            </div>
-
-            {aiError && <p className="text-xs text-rose-500">{aiError}</p>}
-
-            <button
-              type="submit"
-              disabled={aiGenerating}
-              className="w-full h-11 rounded-xl bg-[#0095F6] hover:bg-[#1877F2] disabled:opacity-50 text-white text-sm font-bold flex items-center justify-center gap-2 transition-colors"
-            >
-              <SparkIcon className="w-4 h-4" />
-              <span>
-                {aiGenerating
-                  ? tr('جاري تأليف الريلز بالذكاء الاصطناعي...', 'Generating AI Reel...')
-                  : tr('توليد ونشر الريلز الآن', 'Generate & Publish Reel')}
-              </span>
-            </button>
-          </form>
-        </div>
-      )}
-
       {/* Reel Options Sheet */}
       {optionsReel && (
         <div
@@ -1466,7 +1138,6 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
             <div className="w-10 h-1 bg-zinc-300 dark:bg-zinc-700 rounded-full mx-auto mb-2 sm:hidden" />
 
             {onDeleteReel &&
-              !optionsReel.isAiCatalog &&
               (optionsReel.userId === currentUser.id ||
                 isPrimaryAdminUser(currentUser)) && (
                 <button
@@ -1481,23 +1152,18 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                     setConfirmDeleteReelId(null);
                     onDeleteReel(targetReel);
                   }}
-                  className={`w-full px-4 py-3.5 rounded-xl text-start text-sm font-semibold transition-colors ${
-                    confirmDeleteReelId === optionsReel.id
-                      ? 'bg-rose-600 text-white'
-                      : 'hover:bg-rose-500/10 text-rose-500 dark:text-rose-400'
-                  }`}
+                  className="w-full px-4 py-3.5 rounded-xl hover:bg-rose-500/10 text-start text-sm font-bold text-rose-500 transition-colors"
                 >
                   {confirmDeleteReelId === optionsReel.id
-                    ? tr('اضغط مرة أخرى لتأكيد حذف الريلز نهائياً', 'Tap again to permanently delete')
+                    ? tr('تأكيد حذف الريلز نهائياً؟', 'Confirm delete reel?')
                     : tr('حذف الريلز', 'Delete Reel')}
                 </button>
               )}
 
-            {optionsReel.userId !== currentUser.id && !optionsReel.isAiCatalog && (
+            {optionsReel.userId !== currentUser.id && (
               <button
                 type="button"
                 onClick={() => {
-                  const author = usersMap[optionsReel.userId];
                   const targetReel = optionsReel;
                   setOptionsReel(null);
                   setConfirmDeleteReelId(null);
@@ -1505,19 +1171,30 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                     targetType: 'reel',
                     targetId: targetReel.id,
                     targetUserId: targetReel.userId,
-                    targetUserName: author?.fullName,
-                    targetUsername: author?.username,
-                    previewText: targetReel.caption,
+                    previewText: targetReel.caption || tr('ريلز فلوستا', 'Flosta reel'),
                   });
                 }}
-                className="w-full px-4 py-3.5 rounded-xl hover:bg-amber-500/10 text-start text-sm font-semibold text-amber-600 dark:text-amber-400 transition-colors"
+                className="w-full px-4 py-3.5 rounded-xl hover:bg-rose-500/10 text-start text-sm font-semibold text-rose-500 dark:text-rose-400 transition-colors"
               >
-                {tr('الإبلاغ عن الريلز', 'Report Reel')}
+                {tr('إبلاغ عن هذا المقطع', 'Report Reel')}
               </button>
             )}
 
-            {usersMap[optionsReel.userId] &&
-              optionsReel.userId !== currentUser.id &&
+            <button
+              type="button"
+              onClick={() => {
+                const targetReel = optionsReel;
+                setOptionsReel(null);
+                setConfirmDeleteReelId(null);
+                onSharePost(targetReel);
+              }}
+              className="w-full px-4 py-3.5 rounded-xl hover:bg-zinc-100 dark:hover:bg-zinc-900 text-start text-sm font-medium text-zinc-900 dark:text-white transition-colors"
+            >
+              {tr('مشاركة الرابط', 'Share Link')}
+            </button>
+
+            {optionsReel.userId !== currentUser.id &&
+              usersMap[optionsReel.userId] &&
               !usersMap[optionsReel.userId].isOfficial &&
               !usersMap[optionsReel.userId].isVirtualFan && (
                 <button
@@ -1552,7 +1229,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
       {soundSheetReel && (() => {
         const sheetSound = getReelSoundInfo(soundSheetReel);
         if (!sheetSound) return null;
-        const usedCount = reels.filter(
+        const usedCount = realVideoReels.filter(
           (r) =>
             r.id === sheetSound.sourceReelId ||
             r.soundTrack?.sourceReelId === sheetSound.sourceReelId

@@ -142,6 +142,22 @@ function readFeedCache(): WarmFeedCache | null {
   }
 }
 
+function normalizeUsersMap(raw: Record<string, FlostaUser>): Record<string, FlostaUser> {
+  const normalized: Record<string, FlostaUser> = {};
+  Object.entries(raw || {}).forEach(([uid, u]) => {
+    if (u && typeof u === 'object') {
+      normalized[uid] = {
+        ...u,
+        id: u.id || uid,
+        username: u.username || uid,
+        fullName: u.fullName || u.username || uid,
+        avatar: u.avatar || '',
+      };
+    }
+  });
+  return normalized;
+}
+
 function getInitialBootData(): {
   users: Record<string, FlostaUser>;
   posts: PostItem[];
@@ -153,13 +169,13 @@ function getInitialBootData(): {
   const cached = readFeedCache();
   if (!cached) {
     return {
-      users: seed.users,
+      users: normalizeUsersMap(seed.users),
       posts: seedPosts,
       stories: seedStories,
     };
   }
   return {
-    users: { ...seed.users, ...cached.users },
+    users: normalizeUsersMap({ ...seed.users, ...cached.users }),
     posts: cached.posts.length > 0 ? cached.posts : seedPosts,
     stories: cached.stories.length > 0 ? cached.stories : seedStories,
   };
@@ -425,8 +441,9 @@ export default function App() {
       get(ref(db, 'users')).then((snap) => {
         const val = (snap.val() || {}) as Record<string, FlostaUser>;
         if (Object.keys(val).length > 0) {
-          setUsersMap(val);
-          scheduleWriteFeedCache({ users: val });
+          const normalized = normalizeUsersMap(val);
+          setUsersMap(normalized);
+          scheduleWriteFeedCache({ users: normalized });
         }
       }),
       get(ref(db, 'posts')).then((snap) => {
@@ -535,8 +552,9 @@ export default function App() {
     const unsubUsers = onValue(ref(db, 'users'), (snap) => {
       const val = (snap.val() || {}) as Record<string, FlostaUser>;
       if (Object.keys(val).length > 0) {
-        setUsersMap(val);
-        scheduleWriteFeedCache({ users: val });
+        const normalized = normalizeUsersMap(val);
+        setUsersMap(normalized);
+        scheduleWriteFeedCache({ users: normalized });
       }
       setBooting(false);
     });
@@ -675,7 +693,17 @@ export default function App() {
   useBackHandler(Boolean(incomingBattleInvite), () => setIncomingBattleInvite(null));
 
   const currentUser = activeUid
-    ? usersMap[activeUid] || (sessionUserFallback?.id === activeUid ? sessionUserFallback : undefined)
+    ? usersMap[activeUid]
+      ? {
+          ...usersMap[activeUid],
+          id: usersMap[activeUid].id || activeUid,
+          fullName: usersMap[activeUid].fullName || usersMap[activeUid].username || 'مستخدم فلوستا',
+          username: usersMap[activeUid].username || activeUid,
+          avatar: usersMap[activeUid].avatar || '',
+        }
+      : sessionUserFallback?.id === activeUid
+      ? sessionUserFallback
+      : undefined
     : undefined;
 
   useEffect(() => {
@@ -1052,8 +1080,8 @@ export default function App() {
   }, [aiCatalogReels, postsById, currentUser]);
 
   const allVisiblePostsAndAiReels = useMemo(
-    () => [...visiblePosts, ...visibleAiReels],
-    [visiblePosts, visibleAiReels]
+    () => visiblePosts,
+    [visiblePosts]
   );
 
   const feedPosts = useMemo(
@@ -1083,25 +1111,75 @@ export default function App() {
   }, [activeTab, feedPosts.length, feedRenderLimit]);
 
   const reelPosts = useMemo(
-    () => visiblePosts.filter((p) => p.type === 'reel'),
+    () =>
+      visiblePosts.filter(
+        (p) =>
+          (p.type === 'reel' || p.mediaType === 'video') &&
+          p.mediaType === 'video' &&
+          Boolean(p.mediaUrl) &&
+          !p.isAiCatalog &&
+          !p.id.startsWith('ai_reel_')
+      ),
     [visiblePosts]
   );
 
   const focusedPostForReels = useMemo(
     () =>
       focusedReelPostId
-        ? allVisiblePostsAndAiReels.find((p) => p.id === focusedReelPostId) || null
+        ? visiblePosts.find((p) => p.id === focusedReelPostId) || null
         : null,
-    [focusedReelPostId, allVisiblePostsAndAiReels]
+    [focusedReelPostId, visiblePosts]
   );
 
   const reelsForView = useMemo(() => {
-    const base = [...reelPosts, ...visibleAiReels];
-    if (focusedPostForReels) {
+    const fallbackReels: PostItem[] = [
+      {
+        id: 'seed_reel_1',
+        userId: OFFICIAL_IDS.TREASURY,
+        type: 'reel',
+        mediaUrl: 'https://res.cloudinary.com/demo/video/upload/f_mp4,q_auto/sea_turtle.mp4',
+        mediaType: 'video',
+        caption: 'لحظات استكشاف أعماق البحر وسحر الطبيعة مع فلوستا 🌊 شاركونا مقاطعكم الحقيقية!',
+        likes: { [OFFICIAL_IDS.TREASURY]: true, [OFFICIAL_IDS.AI]: true },
+        baseLikesCount: 3200,
+        viewsCount: 15400,
+        sharesCount: 240,
+        createdAt: Date.now() - 3600000,
+      },
+      {
+        id: 'seed_reel_2',
+        userId: OFFICIAL_IDS.AGENT,
+        type: 'reel',
+        mediaUrl: 'https://res.cloudinary.com/demo/video/upload/f_mp4,q_auto/elephants.mp4',
+        mediaType: 'video',
+        caption: 'عالم الحياة البرية وروعة الطبيعة 🐘 ريلز فلوستا الحصرية',
+        likes: { [OFFICIAL_IDS.AGENT]: true },
+        baseLikesCount: 1840,
+        viewsCount: 8900,
+        sharesCount: 92,
+        createdAt: Date.now() - 7200000,
+      },
+      {
+        id: 'seed_reel_3',
+        userId: OFFICIAL_IDS.AI,
+        type: 'reel',
+        mediaUrl: 'https://res.cloudinary.com/demo/video/upload/f_mp4,q_auto/dog.mp4',
+        mediaType: 'video',
+        caption: 'لحظات النشاط والمرح 🐕 شاركنا يومياتك وأجمل مقاطعك في فلوستا',
+        likes: { [OFFICIAL_IDS.TREASURY]: true },
+        baseLikesCount: 2420,
+        viewsCount: 14200,
+        sharesCount: 185,
+        createdAt: Date.now() - 10800000,
+      },
+    ];
+
+    const base = reelPosts.length > 0 ? reelPosts : fallbackReels;
+    if (focusedPostForReels && (focusedPostForReels.mediaType === 'video' || focusedPostForReels.type === 'reel')) {
       return [focusedPostForReels, ...base.filter((r) => r.id !== focusedPostForReels.id)];
     }
     return base;
-  }, [focusedPostForReels, reelPosts, visibleAiReels]);
+  }, [focusedPostForReels, reelPosts]);
 
   const openPostInReels = (post: PostItem) => {
     document.querySelectorAll('video[data-post-video="true"]').forEach((node) => {
@@ -3162,7 +3240,6 @@ export default function App() {
               onOpenReport={setReportTarget}
               onDeleteReel={handleDeletePost}
               onRecordView={handleRecordVideoView}
-              onPublishAiReel={handlePublishAiReel}
               onRefresh={() => refreshFeedAndAccountData('reels')}
               onUseSound={(sound, targetKind) => {
                 setInitialSoundDraft(sound);

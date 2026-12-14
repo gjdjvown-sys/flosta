@@ -3,7 +3,7 @@ import { sanitizeMediaUrl } from './urlSafety';
 
 export interface ReelDownloadParams {
   mediaUrl: string;
-  mediaType?: 'image' | 'video';
+  mediaType?: 'image' | 'video' | 'ai_reel';
   authorUsername?: string;
   onProgress?: (percent: number, stageLabel: string) => void;
   signal?: AbortSignal;

@@ -16,30 +16,40 @@ interface SendNotificationInput {
 }
 
 export async function sendPushNotification(input: SendNotificationInput): Promise<void> {
-  if (!input.recipientId || input.recipientId === input.sender.id) return;
+  const senderId = input.sender?.id || '';
+  if (!input.recipientId || !senderId || input.recipientId === senderId) return;
 
   try {
     const notifRef = push(ref(db, `notifications/${input.recipientId}`));
-    const payload: PushNotificationItem = {
+    const payload: Record<string, unknown> = {
       id: notifRef.key || String(Date.now()),
       recipientId: input.recipientId,
-      senderId: input.sender.id,
-      senderName: input.sender.fullName,
-      senderUsername: input.sender.username,
-      senderAvatar: input.sender.avatar,
+      senderId,
+      senderName: input.sender?.fullName || input.sender?.username || 'مستخدم فلوستا',
+      senderUsername: input.sender?.username || 'user',
+      senderAvatar: input.sender?.avatar || '',
       type: input.type,
-      title: input.title,
-      body: input.body,
+      title: input.title || '',
+      body: input.body || '',
       targetId: input.targetId || '',
-      ...(input.storyId ? { storyId: input.storyId } : {}),
-      ...(input.officialDecision ? { officialDecision: input.officialDecision } : {}),
-      ...(input.offendingUsername ? { offendingUsername: input.offendingUsername } : {}),
-      ...(input.officialMessage ? { officialMessage: input.officialMessage } : {}),
       read: false,
       createdAt: Date.now(),
     };
 
-    await set(notifRef, payload);
+    if (input.storyId) payload.storyId = input.storyId;
+    if (input.officialDecision) payload.officialDecision = input.officialDecision;
+    if (input.offendingUsername) payload.offendingUsername = input.offendingUsername;
+    if (input.officialMessage) payload.officialMessage = input.officialMessage;
+
+    // Purge any undefined fields to guarantee Firebase RTDB set() never fails
+    const cleanPayload: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(payload)) {
+      if (value !== undefined) {
+        cleanPayload[key] = value;
+      }
+    }
+
+    await set(notifRef, cleanPayload);
 
     // Also attempt FCM push dispatch if recipient registered an FCM device token
     const recipientSnap = await get(ref(db, `users/${input.recipientId}/fcmToken`));
@@ -55,7 +65,7 @@ export async function sendPushNotification(input: SendNotificationInput): Promis
           data: {
             type: input.type,
             targetId: input.targetId || '',
-            senderId: input.sender.id,
+            senderId,
           },
         }),
       }).catch(() => undefined);
