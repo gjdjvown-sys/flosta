@@ -1,21 +1,16 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useBackHandler } from '../lib/backStack';
 import {
   applyCloudinaryVideoTrim,
+  getCloudinaryAudioUrl,
   uploadDataUrlToCloudinary,
   uploadToCloudinary,
 } from '../lib/cloudinary';
-import { DAILY_REELS_REWARD_POINTS, DAILY_REELS_TARGET } from '../lib/constants';
 import {
-  buildCreatorReelEngagement,
-  db,
-  FIRST_REELS_BOOST_LIMIT,
-  get,
-  getTodayDayKey,
-  push,
-  ref,
-  runTransaction,
-  set,
-} from '../lib/firebase';
+  DAILY_REELS_REWARD_POINTS,
+  DAILY_REELS_TARGET,
+} from '../lib/constants';
+import { useAppPreferences } from '../lib/preferences';
 import { isSafeUploadFile } from '../lib/urlSafety';
 import {
   getStoryFontClass,
@@ -25,12 +20,11 @@ import {
   STORY_FILTERS,
   STORY_FONTS,
 } from '../lib/storyStyles';
-import { sendPushNotification } from '../services/notifications';
 import {
   FlostaUser,
   PostItem,
+  ReelSoundTrack,
   StoryFontId,
-  StoryItem,
   StoryMentionSticker,
   StoryTextBgStyle,
   StoryTextLayer,
@@ -40,7 +34,6 @@ import { CloseIcon, ImageIcon } from './Icons';
 import { VideoTrimmerModal } from './VideoTrimmerModal';
 import {
   applyMentionReplacement,
-  extractMentionedUsers,
   getActiveMentionQuery,
   MentionAutocomplete,
   RichMentionText,
@@ -53,13 +46,43 @@ export interface SharedQaDraft {
   responderUsername: string;
 }
 
+export interface StartBackgroundUploadPayload {
+  kind: 'post' | 'reel' | 'story';
+  mediaType: 'image' | 'video' | 'text';
+  previewUrl: string;
+  selectedBlob: Blob | null;
+  remoteMediaUrl?: string;
+  caption: string;
+  trimStart: number;
+  trimEnd: number;
+  originalVideoDuration: number;
+  reelNeedsServerTrim: boolean;
+  selectedSound: ReelSoundTrack | null;
+  storyExtras?: {
+    bgGradient: string;
+    filterCss: string;
+    drawingDataUrl?: string;
+    textLayers: StoryTextLayer[];
+    mentionStickers: StoryMentionSticker[];
+    questionEnabled: boolean;
+    questionPrompt: string;
+    questionColor: string;
+    questionPos: { x: number; y: number; scale: number };
+    sharedQa?: SharedQaDraft | null;
+    sharedQaPos: { x: number; y: number; scale: number };
+  };
+}
+
 interface CreateModalProps {
   currentUser: FlostaUser;
   users: FlostaUser[];
+  reels?: PostItem[];
   initialKind?: 'post' | 'reel' | 'story';
   initialSharedQa?: SharedQaDraft | null;
+  initialSoundTrack?: ReelSoundTrack | null;
+  initialMediaFile?: File | null;
   onClose: () => void;
-  onPublished: (kind: 'post' | 'reel' | 'story') => void;
+  onStartBackgroundUpload: (payload: StartBackgroundUploadPayload) => void;
 }
 
 type StoryTool = 'none' | 'trim' | 'filter' | 'draw' | 'mention' | 'question' | 'caption';
@@ -97,24 +120,59 @@ const MENTION_STYLES: ('gradient' | 'dark' | 'light')[] = ['gradient', 'dark', '
 export const CreateModal: React.FC<CreateModalProps> = ({
   currentUser,
   users,
+  reels = [],
   initialKind = 'post',
   initialSharedQa = null,
+  initialSoundTrack = null,
+  initialMediaFile = null,
   onClose,
-  onPublished,
+  onStartBackgroundUpload,
 }) => {
+  const { tr } = useAppPreferences();
   const [kind, setKind] = useState<'post' | 'reel' | 'story'>(initialSharedQa ? 'story' : initialKind);
-  const [mediaUrl, setMediaUrl] = useState('');
-  const [selectedBlob, setSelectedBlob] = useState<Blob | null>(null);
-  const [mediaType, setMediaType] = useState<'image' | 'video' | 'text'>(
-    initialSharedQa ? 'text' : 'image'
+  const [initialStoryMedia] = useState<{
+    file: File;
+    url: string;
+    isVideo: boolean;
+  } | null>(() => {
+    if (
+      !initialMediaFile ||
+      !isSafeUploadFile(initialMediaFile, 'image-or-video') ||
+      initialMediaFile.size > 100 * 1024 * 1024
+    ) {
+      return null;
+    }
+    return {
+      file: initialMediaFile,
+      url: URL.createObjectURL(initialMediaFile),
+      isVideo: initialMediaFile.type.startsWith('video/'),
+    };
+  });
+  const [mediaUrl, setMediaUrl] = useState(() => initialStoryMedia?.url || '');
+  const [selectedBlob, setSelectedBlob] = useState<Blob | null>(() => initialStoryMedia?.file || null);
+  const [mediaType, setMediaType] = useState<'image' | 'video' | 'text'>(() =>
+    initialSharedQa ? 'text' : initialStoryMedia?.isVideo ? 'video' : 'image'
   );
   const [caption, setCaption] = useState('');
-  const [loading, setLoading] = useState(false);
-  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [error, setError] = useState('');
 
-  // Reels 30s Trimmer state
+  // TikTok-style Music from Published Reels (works on Reels & Stories)
+  const [selectedSound, setSelectedSound] = useState<ReelSoundTrack | null>(initialSoundTrack);
+  const [soundPickerOpen, setSoundPickerOpen] = useState(false);
+  const [soundSearch, setSoundSearch] = useState('');
+  const [previewingSoundId, setPreviewingSoundId] = useState<string | null>(null);
+  const [discardConfirmOpen, setDiscardConfirmOpen] = useState(false);
+  const soundAudioRef = useRef<HTMLAudioElement | null>(null);
+  const previewAudioRef = useRef<HTMLAudioElement | null>(null);
+  const standardFileInputRef = useRef<HTMLInputElement | null>(null);
+  const initialFileLoadedRef = useRef(Boolean(initialStoryMedia));
+
+  // Smart Video Trimmer state
   const [trimmerTarget, setTrimmerTarget] = useState<{ file: File; duration: number } | null>(null);
+  const [originalVideoFile, setOriginalVideoFile] = useState<File | null>(() =>
+    initialStoryMedia?.isVideo ? initialStoryMedia.file : null
+  );
+  const [originalVideoDuration, setOriginalVideoDuration] = useState(0);
   const [reelNeedsServerTrim, setReelNeedsServerTrim] = useState(false);
 
   // Instagram-style Fullscreen Story Studio states
@@ -215,10 +273,17 @@ export const CreateModal: React.FC<CreateModalProps> = ({
     }
   }, [textEditorOpen]);
 
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
+  const latestMediaUrlRef = useRef(mediaUrl);
+  latestMediaUrlRef.current = mediaUrl;
+  useEffect(() => {
+    return () => {
+      if (latestMediaUrlRef.current.startsWith('blob:')) {
+        URL.revokeObjectURL(latestMediaUrlRef.current);
+      }
+    };
+  }, []);
+
+  const loadSelectedFile = (file: File) => {
     if (!isSafeUploadFile(file, 'image-or-video')) {
       setError('نوع الملف غير مدعوم. اختر صورة (JPG/PNG/WebP/GIF) أو فيديو (MP4/WebM/MOV).');
       return;
@@ -232,9 +297,11 @@ export const CreateModal: React.FC<CreateModalProps> = ({
     const isVideo = file.type.startsWith('video/');
 
     if (!isVideo) {
-      if (mediaUrl.startsWith('blob:')) URL.revokeObjectURL(mediaUrl);
       const previewObj = URL.createObjectURL(file);
+      if (mediaUrl.startsWith('blob:')) URL.revokeObjectURL(mediaUrl);
       setSelectedBlob(file);
+      setOriginalVideoFile(null);
+      setOriginalVideoDuration(0);
       setMediaType('image');
       setVideoDuration(0);
       setTrimStart(0);
@@ -245,12 +312,28 @@ export const CreateModal: React.FC<CreateModalProps> = ({
     }
 
     const probeUrl = URL.createObjectURL(file);
+    if (kind === 'story') {
+      if (mediaUrl.startsWith('blob:')) URL.revokeObjectURL(mediaUrl);
+      setSelectedBlob(file);
+      setOriginalVideoFile(file);
+      setOriginalVideoDuration(0);
+      setMediaType('video');
+      setVideoDuration(0);
+      setTrimStart(0);
+      setTrimEnd(0);
+      setStrokes([]);
+      setMediaUrl(probeUrl);
+      return;
+    }
+
     const probeVideo = document.createElement('video');
     probeVideo.preload = 'metadata';
     probeVideo.src = probeUrl;
 
     probeVideo.onloadedmetadata = () => {
       const dur = Number.isFinite(probeVideo.duration) ? probeVideo.duration : 0;
+      setOriginalVideoFile(file);
+      setOriginalVideoDuration(dur);
       if (kind === 'reel' && dur > 30) {
         URL.revokeObjectURL(probeUrl);
         setTrimmerTarget({ file, duration: dur });
@@ -269,6 +352,8 @@ export const CreateModal: React.FC<CreateModalProps> = ({
     probeVideo.onerror = () => {
       if (mediaUrl.startsWith('blob:')) URL.revokeObjectURL(mediaUrl);
       setSelectedBlob(file);
+      setOriginalVideoFile(file);
+      setOriginalVideoDuration(0);
       setMediaType('video');
       setVideoDuration(0);
       setTrimStart(0);
@@ -276,6 +361,176 @@ export const CreateModal: React.FC<CreateModalProps> = ({
       setStrokes([]);
       setMediaUrl(probeUrl);
     };
+  };
+
+  useEffect(() => {
+    if (initialMediaFile && !initialFileLoadedRef.current) {
+      initialFileLoadedRef.current = true;
+      loadSelectedFile(initialMediaFile);
+    }
+  }, [initialMediaFile]);
+
+  // Probe duration & auto-open Smart Trimmer when a video >30s was quick-picked directly into Reel/Post
+  useEffect(() => {
+    if (!initialStoryMedia?.isVideo || initialKind === 'story') return;
+    let cancelled = false;
+    const probeVideo = document.createElement('video');
+    probeVideo.preload = 'metadata';
+    probeVideo.src = initialStoryMedia.url;
+    probeVideo.onloadedmetadata = () => {
+      if (cancelled) return;
+      const dur = Number.isFinite(probeVideo.duration) ? probeVideo.duration : 0;
+      setOriginalVideoFile(initialStoryMedia.file);
+      setOriginalVideoDuration(dur);
+      setVideoDuration(dur);
+      setTrimStart(0);
+      setTrimEnd(dur);
+      if (initialKind === 'reel' && dur > 30) {
+        setTrimmerTarget({ file: initialStoryMedia.file, duration: dur });
+      }
+    };
+    return () => {
+      cancelled = true;
+    };
+  }, [initialStoryMedia, initialKind]);
+
+  // If opened directly to Reel/Post without media (e.g. from Use Sound), jump straight to gallery when allowed
+  useEffect(() => {
+    if (
+      !initialMediaFile &&
+      !initialSharedQa &&
+      (initialKind === 'reel' || initialKind === 'post')
+    ) {
+      const timer = window.setTimeout(() => {
+        try {
+          standardFileInputRef.current?.click();
+        } catch {
+          // Ignore browser gesture restrictions cleanly; picker remains visible
+        }
+      }, 30);
+      return () => window.clearTimeout(timer);
+    }
+  }, [initialKind, initialMediaFile, initialSharedQa]);
+
+  const usersById = useMemo(() => {
+    const map: Record<string, FlostaUser> = {};
+    users.forEach((u) => {
+      map[u.id] = u;
+    });
+    return map;
+  }, [users]);
+
+  const stopSoundPreview = () => {
+    if (previewAudioRef.current) {
+      previewAudioRef.current.pause();
+      previewAudioRef.current.currentTime = 0;
+    }
+    setPreviewingSoundId(null);
+  };
+
+  useEffect(() => {
+    if (!soundPickerOpen) {
+      stopSoundPreview();
+    }
+  }, [soundPickerOpen]);
+
+  useEffect(() => {
+    const audioEl = soundAudioRef.current;
+    if (!audioEl || !selectedSound?.sourceAudioUrl) return;
+    if (soundPickerOpen || discardConfirmOpen) {
+      audioEl.pause();
+      return;
+    }
+    audioEl.volume = 0.9;
+    audioEl.play().catch(() => undefined);
+  }, [selectedSound?.sourceAudioUrl, soundPickerOpen, discardConfirmOpen, kind, mediaUrl, mediaType]);
+
+  const resolveSoundFromReel = (reel: PostItem): ReelSoundTrack => {
+    const author = usersById[reel.userId];
+    if (reel.soundTrack?.sourceAudioUrl) {
+      return {
+        ...reel.soundTrack,
+        sourceReelId: reel.soundTrack.sourceReelId || reel.id,
+      };
+    }
+    const audioUrl = getCloudinaryAudioUrl(reel.mediaUrl);
+    const shortCaption = reel.caption?.trim().slice(0, 40);
+    return {
+      sourceReelId: reel.id,
+      sourceAudioUrl: audioUrl,
+      title: shortCaption || `الصوت الأصلي - ${author?.fullName || 'فلوستا'}`,
+      authorId: author?.id || reel.userId,
+      authorName: author?.fullName || 'مبدع فلوستا',
+      authorUsername: author?.username || 'flosta',
+      authorAvatar: author?.avatar || '',
+    };
+  };
+
+  const toggleSoundPreview = (sound: ReelSoundTrack, id: string) => {
+    const el = previewAudioRef.current;
+    if (!el) return;
+    if (previewingSoundId === id) {
+      el.pause();
+      setPreviewingSoundId(null);
+      return;
+    }
+    el.src = sound.sourceAudioUrl;
+    el.currentTime = 0;
+    el.play()
+      .then(() => setPreviewingSoundId(id))
+      .catch(() => setPreviewingSoundId(null));
+  };
+
+  const availableSoundReels = useMemo(() => {
+    const q = soundSearch.trim().toLowerCase().replace(/^@+/, '');
+    return reels
+      .filter((r) => r.mediaType === 'video' && Boolean(r.mediaUrl))
+      .filter((r) => {
+        if (!q) return true;
+        const author = usersById[r.userId];
+        return (
+          (r.caption || '').toLowerCase().includes(q) ||
+          (r.soundTrack?.title || '').toLowerCase().includes(q) ||
+          (author?.fullName || '').toLowerCase().includes(q) ||
+          (author?.username || '').toLowerCase().includes(q)
+        );
+      });
+  }, [reels, usersById, soundSearch]);
+
+  const hasUnsavedChanges = Boolean(
+    mediaUrl ||
+      textLayers.length > 0 ||
+      strokes.length > 0 ||
+      mentionStickers.length > 0 ||
+      questionEnabled ||
+      selectedSound ||
+      caption.trim() ||
+      draftText.trim() ||
+      initialSharedQa
+  );
+
+  const requestSafeClose = () => {
+    if (hasUnsavedChanges) {
+      setDiscardConfirmOpen(true);
+    } else {
+      onClose();
+    }
+  };
+
+  useBackHandler(textEditorOpen, () => setTextEditorOpen(false));
+  useBackHandler(soundPickerOpen, () => setSoundPickerOpen(false));
+  useBackHandler(Boolean(trimmerTarget), () => setTrimmerTarget(null));
+  useBackHandler(discardConfirmOpen, () => setDiscardConfirmOpen(false));
+  useBackHandler(
+    hasUnsavedChanges && !textEditorOpen && !soundPickerOpen && !trimmerTarget && !discardConfirmOpen,
+    () => setDiscardConfirmOpen(true)
+  );
+
+  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    loadSelectedFile(file);
   };
 
   const handleStartTextStory = () => {
@@ -640,36 +895,14 @@ export const CreateModal: React.FC<CreateModalProps> = ({
     }
   };
 
-  const notifyMentionedUsers = async (
-    textInputs: string[],
-    explicitHandles: string[],
-    targetId: string,
-    contextLabel: string
-  ) => {
-    const combinedText = `${textInputs.join(' ')} ${explicitHandles.map((h) => `@${h}`).join(' ')}`;
-    const mentioned = extractMentionedUsers(combinedText, users);
-    for (const target of mentioned) {
-      if (target.id !== currentUser.id && !target.isOfficial) {
-        await sendPushNotification({
-          recipientId: target.id,
-          sender: currentUser,
-          type: 'mention',
-          title: `أشار إليك ${currentUser.fullName} (@${currentUser.username})`,
-          body: `ذكرك في ${contextLabel}`,
-          targetId,
-        });
-      }
-    }
-  };
-
-  const handlePublish = async (e?: React.FormEvent) => {
+  const handlePublish = (e?: React.FormEvent) => {
     e?.preventDefault();
     if (kind !== 'story' && !mediaUrl) {
-      setError('يرجى اختيار صورة أو مقطع فيديو للنشر.');
+      setError(tr('يرجى اختيار صورة أو مقطع فيديو للنشر.', 'Please choose a photo or video to publish.'));
       return;
     }
     if (kind === 'story' && !mediaUrl && mediaType !== 'text') {
-      setError('اختر صورة أو فيديو، أو أنشئ قصة نصية.');
+      setError(tr('اختر صورة أو فيديو، أو أنشئ قصة نصية.', 'Choose a photo/video or create a text story.'));
       return;
     }
     if (
@@ -681,195 +914,50 @@ export const CreateModal: React.FC<CreateModalProps> = ({
       !questionEnabled &&
       !initialSharedQa
     ) {
-      setError('اكتب نصاً أو أضف سؤالاً أو ارسم على القصة قبل النشر.');
+      setError(tr('اكتب نصاً أو أضف سؤالاً أو ارسم على القصة قبل النشر.', 'Add text, a question, or drawing before sharing.'));
       return;
     }
 
-    setLoading(true);
-    setUploadProgress(0);
-    setError('');
-    try {
-      const now = Date.now();
-      let uploadedMediaUrl = '';
-      if (mediaType !== 'text') {
-        if (selectedBlob) {
-          uploadedMediaUrl = await uploadToCloudinary(
-            selectedBlob,
-            mediaType === 'video' ? 'video' : 'image',
-            (pct) => setUploadProgress(pct)
-          );
-          if (kind === 'reel' && mediaType === 'video' && reelNeedsServerTrim) {
-            uploadedMediaUrl = applyCloudinaryVideoTrim(uploadedMediaUrl, trimStart, trimEnd);
-          }
-        } else if (mediaUrl && !mediaUrl.startsWith('blob:')) {
-          uploadedMediaUrl = mediaUrl;
-        }
+    let drawingDataUrl: string | undefined;
+    if (kind === 'story' && strokes.length > 0 && canvasRef.current) {
+      try {
+        drawingDataUrl = canvasRef.current.toDataURL('image/png');
+      } catch {
+        drawingDataUrl = undefined;
       }
-
-      if (kind === 'story') {
-        const storyRef = push(ref(db, 'stories'));
-        const storyId = storyRef.key || String(now);
-        let drawingUrl: string | undefined;
-        if (strokes.length > 0 && canvasRef.current) {
-          const drawingDataUrl = canvasRef.current.toDataURL('image/png');
-          drawingUrl = await uploadDataUrlToCloudinary(drawingDataUrl, 'image');
-        }
-
-        const allTexts = textLayers.map((l) => l.text);
-        const textMentionUsers = extractMentionedUsers(
-          `${caption} ${allTexts.join(' ')}`,
-          users
-        ).map((u) => u.username);
-        const stickerHandles = mentionStickers.map((m) => m.username);
-        const mergedMentions = Array.from(new Set([...stickerHandles, ...textMentionUsers]));
-        const primaryLayer = textLayers[0];
-
-        const storyObj: StoryItem = {
-          id: storyId,
-          userId: currentUser.id,
-          mediaUrl: mediaType === 'text' ? '' : uploadedMediaUrl,
-          mediaType,
-          caption: caption.trim(),
-          ...(mediaType === 'text' ? { bgGradient } : {}),
-          ...(filterCss && mediaType !== 'text' ? { filterCss } : {}),
-          createdAt: now,
-          expiresAt: now + 24 * 60 * 60 * 1000,
-          ...(mediaType === 'video' && videoDuration > 0 && trimEnd > trimStart
-            ? { trimStart, trimEnd }
-            : {}),
-          ...(textLayers.length > 0 ? { textLayers } : {}),
-          ...(primaryLayer
-            ? {
-                overlayText: primaryLayer.text,
-                overlayColor: primaryLayer.color,
-                overlayPosition: 'center',
-                overlayStyle: primaryLayer.bgStyle === 'neon' ? 'clean' : primaryLayer.bgStyle,
-                overlaySize: primaryLayer.scale > 1.3 ? 'lg' : primaryLayer.scale < 0.85 ? 'sm' : 'md',
-              }
-            : {}),
-          ...(drawingUrl ? { drawingUrl } : {}),
-          ...(mergedMentions.length > 0 ? { mentions: mergedMentions } : {}),
-          ...(mentionStickers.length > 0 ? { mentionStickers } : {}),
-          ...(questionEnabled
-            ? {
-                questionSticker: {
-                  prompt: questionPrompt.trim() || 'اسألني سؤالاً',
-                  color: questionColor,
-                  x: questionPos.x,
-                  y: questionPos.y,
-                  scale: questionPos.scale,
-                },
-              }
-            : {}),
-          ...(initialSharedQa
-            ? {
-                sharedQaCard: {
-                  ...initialSharedQa,
-                  x: sharedQaPos.x,
-                  y: sharedQaPos.y,
-                  scale: sharedQaPos.scale,
-                },
-              }
-            : {}),
-        };
-
-        await set(storyRef, storyObj);
-        await notifyMentionedUsers(
-          [caption, ...allTexts],
-          mergedMentions,
-          currentUser.id,
-          'قصته (ستوري)'
-        );
-      } else {
-        const postRef = push(ref(db, 'posts'));
-        const postId = postRef.key || String(now);
-        let engagementPatch: Partial<PostItem> = {};
-        if (kind === 'reel') {
-          try {
-            const postsSnap = await get(ref(db, 'posts'));
-            const allPosts = (postsSnap.val() || {}) as Record<string, PostItem>;
-            const allReelsCount = Object.values(allPosts).filter(
-              (p) => p.type === 'reel'
-            ).length;
-            if (allReelsCount < FIRST_REELS_BOOST_LIMIT) {
-              engagementPatch = buildCreatorReelEngagement(allReelsCount + 1, now);
-            }
-          } catch {
-            // Ignore boost read failure
-          }
-        }
-
-        const postObj: PostItem = {
-          id: postId,
-          userId: currentUser.id,
-          type: kind,
-          mediaUrl: uploadedMediaUrl,
-          mediaType: mediaType === 'video' ? 'video' : 'image',
-          caption: caption.trim(),
-          ...(kind === 'reel' && mediaType === 'video' && trimEnd > trimStart
-            ? { trimStart, trimEnd }
-            : {}),
-          likes: engagementPatch.likes || {},
-          ...(typeof engagementPatch.baseLikesCount === 'number'
-            ? { baseLikesCount: engagementPatch.baseLikesCount }
-            : {}),
-          comments: engagementPatch.comments || {},
-          sharesCount: engagementPatch.sharesCount || 0,
-          viewsCount: engagementPatch.viewsCount || 0,
-          ...(engagementPatch.autoBoosted ? { autoBoosted: true } : {}),
-          createdAt: now,
-        };
-        await set(postRef, postObj);
-        if (kind === 'reel') {
-          try {
-            const todayKey = getTodayDayKey(now);
-            const allPostsSnap = await get(ref(db, 'posts'));
-            const allPostsMap = (allPostsSnap.val() || {}) as Record<string, PostItem>;
-            const todayUserReels = Object.values(allPostsMap).filter(
-              (p) =>
-                p.userId === currentUser.id &&
-                p.type === 'reel' &&
-                getTodayDayKey(p.createdAt) === todayKey
-            );
-            if (todayUserReels.length >= DAILY_REELS_TARGET) {
-              await runTransaction(ref(db, `users/${currentUser.id}`), (userObj) => {
-                if (!userObj || typeof userObj !== 'object') return userObj;
-                const u = userObj as FlostaUser;
-                if (u.dailyReelTask?.dayKey === todayKey && u.dailyReelTask?.rewarded) {
-                  return;
-                }
-                return {
-                  ...u,
-                  points: Number(u.points || 0) + DAILY_REELS_REWARD_POINTS,
-                  dailyReelTask: {
-                    dayKey: todayKey,
-                    rewarded: true,
-                    clawedBack: false,
-                    rewardedAt: now,
-                  },
-                };
-              });
-            }
-          } catch {
-            // Non-blocking daily task update
-          }
-        }
-        await notifyMentionedUsers(
-          [caption],
-          [],
-          postId,
-          kind === 'reel' ? 'مقطع ريلز' : 'منشور جديد'
-        );
-      }
-      onPublished(kind);
-      onClose();
-    } catch (err) {
-      console.error(err);
-      setError('تعذر رفع الملف أو النشر الآن، يرجى المحاولة مرة أخرى.');
-    } finally {
-      setLoading(false);
-      setUploadProgress(null);
     }
+
+    onStartBackgroundUpload({
+      kind,
+      mediaType: kind === 'story' ? mediaType : mediaType === 'video' ? 'video' : 'image',
+      previewUrl: mediaUrl && !mediaUrl.startsWith('blob:') ? mediaUrl : '',
+      selectedBlob: mediaType === 'text' ? null : selectedBlob,
+      remoteMediaUrl: mediaUrl && !mediaUrl.startsWith('blob:') ? mediaUrl : undefined,
+      caption: caption.trim(),
+      trimStart,
+      trimEnd,
+      originalVideoDuration,
+      reelNeedsServerTrim,
+      selectedSound,
+      ...(kind === 'story'
+        ? {
+            storyExtras: {
+              bgGradient,
+              filterCss,
+              drawingDataUrl,
+              textLayers,
+              mentionStickers,
+              questionEnabled,
+              questionPrompt: questionPrompt.trim() || 'اسألني سؤالاً',
+              questionColor,
+              questionPos,
+              sharedQa: initialSharedQa,
+              sharedQaPos,
+            },
+          }
+        : {}),
+    });
+    onClose();
   };
 
   const activeCaptionQuery = getActiveMentionQuery(caption);
@@ -895,6 +983,181 @@ export const CreateModal: React.FC<CreateModalProps> = ({
     const next = STORY_BG_GRADIENTS[(idx + 1) % STORY_BG_GRADIENTS.length];
     setBgGradient(next.css);
   };
+
+  const soundPickerOverlay = soundPickerOpen && (
+    <div
+      onClick={() => setSoundPickerOpen(false)}
+      className="fixed inset-0 z-[70] bg-black/75 backdrop-blur-md flex items-end sm:items-center justify-center p-0 sm:p-4"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="w-full sm:max-w-md h-[78dvh] sm:h-[72dvh] bg-white dark:bg-zinc-950 border-t sm:border border-zinc-200 dark:border-zinc-800 rounded-t-3xl sm:rounded-2xl flex flex-col overflow-hidden shadow-2xl"
+      >
+        <div className="px-4 py-3.5 border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <span className="w-7 h-7 rounded-full bg-gradient-to-tr from-fuchsia-600 to-sky-500 flex items-center justify-center text-xs">
+              🎵
+            </span>
+            <h3 className="text-sm font-display font-bold text-zinc-900 dark:text-white">
+              {tr('إضافة موسيقى من الريلزات المنشورة', 'Add Music from Published Reels')}
+            </h3>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSoundPickerOpen(false)}
+            className="min-h-[36px] min-w-[36px] flex items-center justify-center text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white"
+            aria-label={tr('إغلاق', 'Close')}
+          >
+            <CloseIcon className="w-5 h-5" />
+          </button>
+        </div>
+
+        <div className="p-3 border-b border-zinc-200 dark:border-zinc-900 space-y-2">
+          <input
+            type="text"
+            value={soundSearch}
+            onChange={(e) => setSoundSearch(e.target.value)}
+            placeholder={tr('ابحث باسم المقطع أو المبدع (@username)...', 'Search audio or creator...')}
+            className="w-full h-9 px-3 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-xs text-zinc-900 dark:text-white placeholder:text-zinc-500 focus:outline-none focus:border-sky-500"
+          />
+          {selectedSound && (
+            <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-sky-500/10 border border-sky-500/30">
+              <p className="text-[11px] font-semibold text-sky-600 dark:text-sky-300 truncate">
+                {tr('المختار حالياً:', 'Selected:')} {selectedSound.title}
+              </p>
+              <button
+                type="button"
+                onClick={() => setSelectedSound(null)}
+                className="text-[11px] font-bold text-rose-500 dark:text-rose-400 shrink-0"
+              >
+                {tr('إزالة الصوت', 'Remove')}
+              </button>
+            </div>
+          )}
+        </div>
+
+        <audio
+          ref={previewAudioRef}
+          onEnded={() => setPreviewingSoundId(null)}
+          className="hidden"
+        />
+
+        <div className="flex-1 overflow-y-auto divide-y divide-zinc-200 dark:divide-zinc-900/70">
+          {availableSoundReels.length === 0 ? (
+            <div className="py-16 text-center px-6">
+              <p className="text-sm font-semibold text-zinc-700 dark:text-zinc-300">
+                {tr('لا توجد أصوات ريلز متاحة حالياً', 'No reel audio available yet')}
+              </p>
+              <p className="text-xs text-zinc-500 mt-1">
+                {tr(
+                  'ستظهر هنا المقاطع الصوتية المستخرجة من جميع الريلزات المنشورة على فلوستا.',
+                  'Audio extracted from published Reels will appear here.'
+                )}
+              </p>
+            </div>
+          ) : (
+            availableSoundReels.map((reel) => {
+              const sound = resolveSoundFromReel(reel);
+              const isPlaying = previewingSoundId === reel.id;
+              const isChosen =
+                selectedSound?.sourceAudioUrl === sound.sourceAudioUrl ||
+                selectedSound?.sourceReelId === reel.id;
+              return (
+                <div
+                  key={reel.id}
+                  className={`flex items-center justify-between gap-2.5 p-3 transition-colors ${
+                    isChosen ? 'bg-sky-500/10' : 'hover:bg-zinc-100 dark:hover:bg-zinc-900/60'
+                  }`}
+                >
+                  <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                    <button
+                      type="button"
+                      onClick={() => toggleSoundPreview(sound, reel.id)}
+                      aria-label={isPlaying ? tr('إيقاف المعاينة', 'Pause') : tr('استماع للموسيقى', 'Preview')}
+                      className={`w-10 h-10 rounded-full border flex items-center justify-center shrink-0 transition-colors ${
+                        isPlaying
+                          ? 'bg-[#0095F6] border-sky-400 text-white'
+                          : 'bg-zinc-100 dark:bg-zinc-900 border-zinc-300 dark:border-zinc-700 text-zinc-800 dark:text-zinc-200 hover:bg-zinc-200 dark:hover:bg-zinc-800'
+                      }`}
+                    >
+                      {isPlaying ? '❚❚' : '▶'}
+                    </button>
+                    <Avatar src={sound.authorAvatar} name={sound.authorName} size="sm" />
+                    <div className="min-w-0 flex-1">
+                      <p className="text-xs font-bold text-zinc-900 dark:text-white truncate emoji-native">
+                        {sound.title}
+                      </p>
+                      <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate" dir="ltr">
+                        @{sound.authorUsername}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedSound(sound);
+                      stopSoundPreview();
+                      setSoundPickerOpen(false);
+                    }}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-bold shrink-0 transition-colors ${
+                      isChosen
+                        ? 'bg-emerald-500/20 border border-emerald-500/40 text-emerald-700 dark:text-emerald-300'
+                        : 'bg-[#0095F6] hover:bg-[#1877F2] text-white'
+                    }`}
+                  >
+                    {isChosen ? tr('مختار ✓', 'Selected ✓') : tr('استخدام', 'Use')}
+                  </button>
+                </div>
+              );
+            })
+          )}
+        </div>
+      </div>
+    </div>
+  );
+
+  const discardConfirmOverlay = discardConfirmOpen && (
+    <div
+      onClick={() => setDiscardConfirmOpen(false)}
+      className="fixed inset-0 z-[80] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-xs bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded-3xl p-5 text-center space-y-4 shadow-2xl"
+      >
+        <div className="space-y-1.5">
+          <h3 className="text-sm font-display font-bold text-zinc-900 dark:text-white">
+            {tr('هل أنت متأكد من حذف التعديلات والخروج؟', 'Discard unsaved edits?')}
+          </h3>
+          <p className="text-xs text-zinc-500 dark:text-zinc-400 leading-relaxed">
+            {tr(
+              'سيتم فقدان كافة التعديلات غير المنشورة الحالية إذا غادرت الآن.',
+              'If you leave now, your unpublished edits will be lost.'
+            )}
+          </p>
+        </div>
+        <div className="flex flex-col gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              setDiscardConfirmOpen(false);
+              onClose();
+            }}
+            className="w-full h-11 rounded-xl bg-rose-600 hover:bg-rose-500 text-xs font-bold text-white transition-colors"
+          >
+            {tr('حذف وخروج', 'Discard & Exit')}
+          </button>
+          <button
+            type="button"
+            onClick={() => setDiscardConfirmOpen(false)}
+            className="w-full h-11 rounded-xl bg-zinc-100 dark:bg-zinc-900 hover:bg-zinc-200 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-zinc-800 text-xs font-bold text-zinc-900 dark:text-white transition-colors"
+          >
+            {tr('استمرار في التعديل', 'Keep Editing')}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
 
   // =========================================================================
   // FULL-SCREEN 9:16 INSTAGRAM STORY STUDIO (when media/text story is active)
@@ -926,7 +1189,7 @@ export const CreateModal: React.FC<CreateModalProps> = ({
                 src={mediaUrl}
                 autoPlay
                 loop
-                muted={false}
+                muted={Boolean(selectedSound)}
                 playsInline
                 onLoadedMetadata={handleVideoLoadedMetadata}
                 onTimeUpdate={handleVideoTimeUpdate}
@@ -942,8 +1205,39 @@ export const CreateModal: React.FC<CreateModalProps> = ({
               />
             )}
 
+            {selectedSound && (
+              <audio ref={soundAudioRef} src={selectedSound.sourceAudioUrl} autoPlay loop playsInline className="hidden" />
+            )}
+
             {/* Top subtle scrim for crisp buttons */}
             <div className="absolute inset-x-0 top-0 h-28 bg-gradient-to-b from-black/65 to-transparent pointer-events-none z-10" />
+
+            {/* Selected TikTok/Reels Sound Pill inside Story Canvas */}
+            {selectedSound && !textEditorOpen && (
+              <div
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setSoundPickerOpen(true);
+                }}
+                className="absolute top-16 left-1/2 -translate-x-1/2 z-30 max-w-[82%] px-3 py-1.5 rounded-full bg-black/65 backdrop-blur-md border border-white/20 flex items-center gap-2 cursor-pointer shadow-lg"
+              >
+                <span className="text-xs shrink-0 animate-pulse">🎵</span>
+                <span className="text-[11px] font-bold text-white truncate emoji-native">
+                  {selectedSound.title}
+                </span>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setSelectedSound(null);
+                  }}
+                  aria-label="إزالة الموسيقى"
+                  className="text-zinc-300 hover:text-white text-xs px-1"
+                >
+                  ×
+                </button>
+              </div>
+            )}
 
             {/* Drawing Canvas */}
             <canvas
@@ -1257,7 +1551,7 @@ export const CreateModal: React.FC<CreateModalProps> = ({
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={onClose}
+                    onClick={requestSafeClose}
                     aria-label="إغلاق الاستوديو"
                     className="w-10 h-10 rounded-full bg-black/55 backdrop-blur-md border border-white/15 text-white flex items-center justify-center hover:bg-black/80"
                   >
@@ -1300,6 +1594,28 @@ export const CreateModal: React.FC<CreateModalProps> = ({
                         className="w-9 h-9 rounded-full border-2 border-white shadow-lg"
                       />
                     )}
+
+                    {/* Music from Reels */}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedElement(null);
+                        setSoundPickerOpen(true);
+                      }}
+                      aria-label="إضافة موسيقى من الريلز"
+                      title="موسيقى الريلز"
+                      className={`w-10 h-10 rounded-full backdrop-blur-md border flex items-center justify-center transition-colors ${
+                        selectedSound
+                          ? 'bg-[#0095F6] border-white/40 text-white'
+                          : 'bg-black/55 border-white/15 text-white hover:bg-black/80'
+                      }`}
+                    >
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" className="w-4 h-4">
+                        <path strokeLinecap="round" strokeLinejoin="round" d="M9 18V5l12-2v13" />
+                        <circle cx="6" cy="18" r="3" />
+                        <circle cx="18" cy="16" r="3" />
+                      </svg>
+                    </button>
 
                     {/* Aa Add Text */}
                     <button
@@ -1897,22 +2213,17 @@ export const CreateModal: React.FC<CreateModalProps> = ({
 
               <button
                 type="button"
-                disabled={loading}
                 onClick={() => handlePublish()}
-                className="flex-1 max-w-[230px] h-11 px-4 rounded-full bg-white hover:bg-zinc-200 disabled:opacity-50 text-black text-xs font-bold flex items-center justify-center gap-2 shadow-xl transition-colors"
+                className="flex-1 max-w-[230px] h-11 px-4 rounded-full bg-white hover:bg-zinc-200 text-black text-xs font-bold flex items-center justify-center gap-2 shadow-xl transition-colors"
               >
                 <Avatar src={currentUser.avatar} name={currentUser.fullName} size="xs" />
-                <span>
-                  {loading
-                    ? uploadProgress !== null
-                      ? `جاري الرفع ${uploadProgress}%`
-                      : 'جاري النشر...'
-                    : 'نشر في قصتك'}
-                </span>
+                <span>{tr('نشر في قصتك', 'Share to Story')}</span>
               </button>
             </div>
           )}
         </div>
+        {soundPickerOverlay}
+        {discardConfirmOverlay}
       </div>
     );
   }
@@ -1921,30 +2232,30 @@ export const CreateModal: React.FC<CreateModalProps> = ({
   // STANDARD CREATE MODAL (Post / Reel / Story Initial Media or Text Picker)
   // =========================================================================
   return (
-    <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-4">
-      <div className="w-full max-w-md max-h-[94vh] bg-zinc-950 border border-zinc-800 rounded-2xl flex flex-col overflow-hidden">
-        <div className="px-4 py-3.5 border-b border-zinc-800 flex items-center justify-between shrink-0">
+    <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4">
+      <div className="w-full max-w-md max-h-[94vh] bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded-2xl flex flex-col overflow-hidden shadow-2xl">
+        <div className="px-4 py-3.5 border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-between shrink-0">
           <button
             type="button"
-            onClick={onClose}
-            aria-label="إغلاق"
-            className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-full text-zinc-400 hover:text-white"
+            onClick={requestSafeClose}
+            aria-label={tr('إغلاق', 'Close')}
+            className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-full text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white"
           >
             <CloseIcon className="w-5 h-5" />
           </button>
-          <h2 className="text-sm font-display font-bold text-white">
-            {kind === 'story' ? 'إنشاء قصة جديدة' : 'إنشاء محتوى جديد'}
+          <h2 className="text-sm font-display font-bold text-zinc-900 dark:text-white">
+            {kind === 'story' ? tr('إنشاء قصة جديدة', 'Create Story') : tr('إنشاء محتوى جديد', 'Create New Content')}
           </h2>
           <span className="w-9" />
         </div>
 
         <form onSubmit={handlePublish} className="p-4 space-y-4 overflow-y-auto flex-1">
-          {!initialSharedQa && (
-            <div className="grid grid-cols-3 gap-1 p-1 bg-zinc-900 rounded-xl border border-zinc-800">
+          {!initialSharedQa && initialKind !== 'story' && (
+            <div className="grid grid-cols-3 gap-1 p-1 bg-zinc-100 dark:bg-zinc-900 rounded-xl border border-zinc-200 dark:border-zinc-800">
               {[
-                { id: 'post', label: 'منشور' },
-                { id: 'reel', label: 'ريلز' },
-                { id: 'story', label: 'قصة 24س' },
+                { id: 'post', label: tr('منشور', 'Post') },
+                { id: 'reel', label: tr('ريلز', 'Reel') },
+                { id: 'story', label: tr('قصة 24س', 'Story 24h') },
               ].map((tab) => (
                 <button
                   key={tab.id}
@@ -1956,9 +2267,25 @@ export const CreateModal: React.FC<CreateModalProps> = ({
                     if (nextKind !== 'story' && mediaType === 'text') {
                       setMediaType('image');
                     }
+                    if (nextKind !== 'story' && !mediaUrl) {
+                      standardFileInputRef.current?.click();
+                    } else if (
+                      nextKind === 'reel' &&
+                      mediaType === 'video' &&
+                      originalVideoFile &&
+                      originalVideoDuration > 30 &&
+                      trimEnd - trimStart > 30
+                    ) {
+                      setTrimmerTarget({
+                        file: originalVideoFile,
+                        duration: originalVideoDuration,
+                      });
+                    }
                   }}
                   className={`py-2 text-xs font-semibold rounded-lg transition-colors ${
-                    kind === tab.id ? 'bg-zinc-800 text-white' : 'text-zinc-400 hover:text-zinc-200'
+                    kind === tab.id
+                      ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-white shadow-sm'
+                      : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200'
                   }`}
                 >
                   {tab.label}
@@ -1968,42 +2295,96 @@ export const CreateModal: React.FC<CreateModalProps> = ({
           )}
 
           {mediaUrl && kind !== 'story' ? (
-            <div className="relative rounded-2xl overflow-hidden bg-black border border-zinc-800 flex items-center justify-center">
+            <div className="relative rounded-2xl overflow-hidden bg-black border border-zinc-200 dark:border-zinc-800 flex items-center justify-center">
               {mediaType === 'video' ? (
-                <video src={mediaUrl} controls className="w-full max-h-72 object-cover" />
+                <video
+                  src={mediaUrl}
+                  controls
+                  muted={Boolean(kind === 'reel' && selectedSound)}
+                  playsInline
+                  onLoadedMetadata={(e) => {
+                    if (trimStart > 0 && e.currentTarget.currentTime < trimStart) {
+                      e.currentTarget.currentTime = trimStart;
+                    }
+                  }}
+                  onTimeUpdate={(e) => {
+                    if (trimEnd > trimStart && (trimStart > 0.05 || (originalVideoDuration > 0 && trimEnd < originalVideoDuration - 0.1))) {
+                      if (e.currentTarget.currentTime < trimStart || e.currentTarget.currentTime >= trimEnd) {
+                        e.currentTarget.currentTime = trimStart;
+                      }
+                    }
+                  }}
+                  className="w-full max-h-72 object-cover"
+                />
               ) : (
                 <img src={mediaUrl} alt="معاينة" className="w-full max-h-72 object-cover" />
               )}
-              <label className="absolute top-2.5 left-2.5 z-20 px-2.5 py-1 rounded-full bg-black/75 border border-white/15 text-[11px] text-white cursor-pointer hover:bg-black">
-                تغيير الملف
-                <input
-                  type="file"
-                  accept="video/mp4,video/webm,video/quicktime,image/jpeg,image/png,image/webp,image/gif"
-                  onChange={handleFileChange}
+              {kind === 'reel' && selectedSound && (
+                <audio
+                  ref={soundAudioRef}
+                  src={selectedSound.sourceAudioUrl}
+                  autoPlay
+                  loop
+                  playsInline
                   className="hidden"
                 />
-              </label>
+              )}
+              <div className="absolute top-2.5 start-2.5 z-20 flex items-center gap-1.5">
+                {mediaType === 'video' && originalVideoFile && originalVideoDuration > 1.5 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setTrimmerTarget({
+                        file: originalVideoFile,
+                        duration: originalVideoDuration,
+                      })
+                    }
+                    className="px-2.5 py-1 rounded-full bg-[#0095F6]/90 hover:bg-[#0095F6] border border-white/20 text-[11px] font-bold text-white transition-colors"
+                  >
+                    {tr('قص الفيديو', 'Trim')}
+                  </button>
+                )}
+                <label className="px-2.5 py-1 rounded-full bg-black/75 border border-white/15 text-[11px] text-white cursor-pointer hover:bg-black">
+                  {tr('تغيير الملف', 'Change')}
+                  <input
+                    type="file"
+                    accept="video/mp4,video/webm,video/quicktime,image/jpeg,image/png,image/webp,image/gif"
+                    onChange={handleFileChange}
+                    className="hidden"
+                  />
+                </label>
+              </div>
+              {mediaType === 'video' &&
+                trimEnd > trimStart &&
+                (trimStart > 0.05 || (originalVideoDuration > 0 && trimEnd < originalVideoDuration - 0.1)) && (
+                  <div className="absolute top-2.5 end-2.5 z-20 px-2.5 py-1 rounded-full bg-black/75 border border-emerald-500/40 text-[10px] font-mono-num text-emerald-300">
+                    {tr('مقصوص:', 'Trimmed:')} {trimStart.toFixed(1)}s - {trimEnd.toFixed(1)}s
+                  </div>
+                )}
             </div>
           ) : (
             <div className="space-y-2.5">
-              <label className="block border border-dashed border-zinc-700 hover:border-sky-500 rounded-2xl p-5 text-center cursor-pointer transition-colors bg-zinc-900/40">
+              <label className="block border border-dashed border-zinc-300 dark:border-zinc-700 hover:border-sky-500 rounded-2xl p-5 text-center cursor-pointer transition-colors bg-zinc-50 dark:bg-zinc-900/40">
                 <input
+                  ref={standardFileInputRef}
                   type="file"
                   accept="video/mp4,video/webm,video/quicktime,image/jpeg,image/png,image/webp,image/gif"
                   onChange={handleFileChange}
                   className="hidden"
                 />
                 <div className="flex flex-col items-center gap-2 py-4">
-                  <div className="w-12 h-12 rounded-full bg-zinc-900 border border-zinc-800 flex items-center justify-center text-zinc-300">
+                  <div className="w-12 h-12 rounded-full bg-zinc-200 dark:bg-zinc-900 border border-zinc-300 dark:border-zinc-800 flex items-center justify-center text-zinc-700 dark:text-zinc-300">
                     <ImageIcon className="w-6 h-6" />
                   </div>
-                  <p className="text-sm font-semibold text-white">اختر صورة أو فيديو من جهازك</p>
-                  <p className="text-xs text-zinc-400">
+                  <p className="text-sm font-semibold text-zinc-900 dark:text-white">
+                    {tr('اختر صورة أو فيديو من جهازك', 'Choose a photo or video from device')}
+                  </p>
+                  <p className="text-xs text-zinc-500 dark:text-zinc-400">
                     {kind === 'reel'
-                      ? 'يدعم مقاطع الفيديو بالصوت والصورة أو الصور'
+                      ? tr('يدعم مقاطع الفيديو بالصوت والصورة أو الصور', 'Supports videos with sound or photos')
                       : kind === 'story'
-                      ? 'محرر قصص انستجرام كامل: تحريك، تكبير، خطوط عربية، رسم، ملصق أسئلة'
-                      : 'صورة عالية الدقة أو فيديو قصير'}
+                      ? tr('محرر قصص كامل: تحريك، تكبير، خطوط عربية، رسم، ملصق أسئلة', 'Full story studio: text, stickers, filters & drawing')
+                      : tr('صورة عالية الدقة أو فيديو قصير', 'High-res photo or short video')}
                   </p>
                 </div>
               </label>
@@ -2012,10 +2393,60 @@ export const CreateModal: React.FC<CreateModalProps> = ({
                 <button
                   type="button"
                   onClick={handleStartTextStory}
-                  className="w-full py-3.5 px-4 rounded-2xl bg-gradient-to-l from-fuchsia-600/25 via-rose-500/25 to-amber-500/25 border border-zinc-800 hover:border-zinc-600 text-xs font-bold text-white flex items-center justify-center gap-2 transition-colors"
+                  className="w-full py-3.5 px-4 rounded-2xl bg-gradient-to-l from-fuchsia-600/20 via-rose-500/20 to-amber-500/20 border border-zinc-300 dark:border-zinc-800 hover:border-zinc-400 dark:hover:border-zinc-600 text-xs font-bold text-zinc-900 dark:text-white flex items-center justify-center gap-2 transition-colors"
                 >
                   <span className="font-display text-sm">Aa</span>
-                  <span>إنشاء قصة نصية (بخطوط انستجرام وخلفيات ملونة)</span>
+                  <span>{tr('إنشاء قصة نصية (بخطوط انستجرام وخلفيات ملونة)', 'Create Text Story')}</span>
+                </button>
+              )}
+            </div>
+          )}
+
+          {kind === 'reel' && (
+            <div className="space-y-2">
+              {selectedSound ? (
+                <div className="p-2.5 rounded-xl bg-sky-500/10 border border-sky-500/35 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="w-8 h-8 rounded-full bg-[#0095F6]/20 border border-sky-400/40 flex items-center justify-center text-sm shrink-0">
+                      🎵
+                    </span>
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-zinc-900 dark:text-white truncate emoji-native">
+                        {selectedSound.title}
+                      </p>
+                      <p className="text-[11px] text-sky-600 dark:text-sky-300 truncate" dir="ltr">
+                        @{selectedSound.authorUsername}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setSoundPickerOpen(true)}
+                      className="px-2.5 py-1 rounded-lg bg-white dark:bg-zinc-900 border border-zinc-300 dark:border-zinc-700 text-[11px] font-bold text-zinc-900 dark:text-white"
+                    >
+                      {tr('تغيير', 'Change')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedSound(null)}
+                      className="px-2 py-1 rounded-lg bg-rose-500/15 text-[11px] font-bold text-rose-600 dark:text-rose-300"
+                    >
+                      {tr('إزالة', 'Remove')}
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setSoundPickerOpen(true)}
+                  className="w-full py-2.5 px-3.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 hover:bg-zinc-200 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-zinc-800 text-xs font-bold text-zinc-900 dark:text-white flex items-center justify-between transition-colors"
+                >
+                  <span className="flex items-center gap-2">
+                    <span>🎵</span>
+                    <span>{tr('إضافة موسيقى من الريلزات المنشورة', 'Add music from Reels')}</span>
+                  </span>
+                  <span className="text-[#0095F6] text-[11px]">{tr('اختيار', 'Select')}</span>
                 </button>
               )}
             </div>
@@ -2023,13 +2454,15 @@ export const CreateModal: React.FC<CreateModalProps> = ({
 
           {kind !== 'story' && (
             <div className="space-y-1.5">
-              <label className="block text-xs text-zinc-400">الوصف (اختياري — اكتب @ للمنشن)</label>
+              <label className="block text-xs text-zinc-500 dark:text-zinc-400">
+                {tr('الوصف (اختياري — اكتب @ للمنشن)', 'Caption (optional — type @ to mention)')}
+              </label>
               <textarea
                 rows={2}
                 value={caption}
                 onChange={(e) => setCaption(e.target.value)}
-                placeholder="اكتب وصفاً أو اذكر أصدقاءك بـ @username..."
-                className="w-full p-3 rounded-xl bg-zinc-900 border border-zinc-800 text-sm text-white placeholder:text-zinc-500 emoji-native focus:outline-none focus:border-sky-500 resize-none"
+                placeholder={tr('اكتب وصفاً أو اذكر أصدقاءك بـ @username...', 'Write a caption or @mention friends...')}
+                className="w-full p-3 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-sm text-zinc-900 dark:text-white placeholder:text-zinc-500 emoji-native focus:outline-none focus:border-sky-500 resize-none"
               />
               {activeCaptionQuery !== null && (
                 <MentionAutocomplete
@@ -2042,34 +2475,15 @@ export const CreateModal: React.FC<CreateModalProps> = ({
             </div>
           )}
 
-          {loading && uploadProgress !== null && (
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between text-[11px] text-sky-400">
-                <span>جاري الرفع إلى التخزين السحابي...</span>
-                <span className="font-mono-num">{uploadProgress}%</span>
-              </div>
-              <div className="h-1.5 rounded-full bg-zinc-900 overflow-hidden">
-                <div
-                  className="h-full bg-[#0095F6] transition-all duration-150"
-                  style={{ width: `${uploadProgress}%` }}
-                />
-              </div>
-            </div>
-          )}
-
-          {error && <p className="text-xs text-rose-400">{error}</p>}
+          {error && <p className="text-xs text-rose-500 dark:text-rose-400">{error}</p>}
 
           {kind !== 'story' && (
             <button
               type="submit"
-              disabled={loading || !mediaUrl}
+              disabled={!mediaUrl}
               className="w-full h-11 rounded-xl bg-[#0095F6] hover:bg-[#1877F2] disabled:opacity-50 text-white text-sm font-semibold transition-colors"
             >
-              {loading
-                ? uploadProgress !== null
-                  ? `جاري الرفع (${uploadProgress}%)...`
-                  : 'جاري النشر...'
-                : 'نشر الآن'}
+              {tr('نشر الآن (يكمل بالخلفية)', 'Share Now')}
             </button>
           )}
         </form>
@@ -2079,21 +2493,29 @@ export const CreateModal: React.FC<CreateModalProps> = ({
         <VideoTrimmerModal
           file={trimmerTarget.file}
           duration={trimmerTarget.duration}
-          maxDuration={30}
+          maxDuration={kind === 'reel' ? 30 : Math.min(60, Math.max(30, trimmerTarget.duration))}
+          initialStart={trimStart}
+          initialEnd={trimEnd > trimStart ? trimEnd : undefined}
           onCancel={() => setTrimmerTarget(null)}
           onConfirm={(res) => {
             if (mediaUrl.startsWith('blob:')) URL.revokeObjectURL(mediaUrl);
             setSelectedBlob(res.blob);
             setMediaUrl(res.previewUrl);
             setMediaType('video');
-            setVideoDuration(Math.max(1, res.trimEnd - res.trimStart));
+            setVideoDuration(trimmerTarget.duration);
             setTrimStart(res.trimStart);
             setTrimEnd(res.trimEnd);
-            setReelNeedsServerTrim(!res.trimmedClientSide);
+            setReelNeedsServerTrim(
+              res.trimStart > 0.05 ||
+                (trimmerTarget.duration > 0 && res.trimEnd < trimmerTarget.duration - 0.1) ||
+                !res.trimmedClientSide
+            );
             setTrimmerTarget(null);
           }}
         />
       )}
+      {soundPickerOverlay}
+      {discardConfirmOverlay}
     </div>
   );
 };

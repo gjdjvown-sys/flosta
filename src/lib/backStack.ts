@@ -1,8 +1,8 @@
 import { useEffect, useRef } from 'react';
 
-interface StackEntry {
+export interface StackEntry {
   id: string;
-  close: () => void;
+  close: () => void | boolean;
 }
 
 const stack: StackEntry[] = [];
@@ -18,14 +18,31 @@ function ensurePopstateListener() {
     const top = stack.pop();
     if (!top) return;
     closingFromPopstateId = top.id;
+    let shouldStayArmed = false;
     try {
-      top.close();
+      const result = top.close();
+      if (result === false) {
+        shouldStayArmed = true;
+      }
     } finally {
-      window.setTimeout(() => {
-        if (closingFromPopstateId === top.id) {
-          closingFromPopstateId = null;
+      if (shouldStayArmed) {
+        stack.push(top);
+        try {
+          window.history.pushState(
+            { ...(window.history.state || {}), flostaBackId: top.id },
+            ''
+          );
+        } catch {
+          // Ignore history pushState restriction in sandboxed frames
         }
-      }, 0);
+        closingFromPopstateId = null;
+      } else {
+        window.setTimeout(() => {
+          if (closingFromPopstateId === top.id) {
+            closingFromPopstateId = null;
+          }
+        }, 0);
+      }
     }
   });
 }
@@ -33,8 +50,9 @@ function ensurePopstateListener() {
 /**
  * Registers a LIFO overlay/modal with browser/Android WebView history so pressing
  * the hardware Back button closes only the topmost active layer step-by-step.
+ * Returning `false` from `onClose` re-arms the guard in-place without popping out.
  */
-export function useBackHandler(isOpen: boolean, onClose: () => void) {
+export function useBackHandler(isOpen: boolean, onClose: () => void | boolean) {
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 

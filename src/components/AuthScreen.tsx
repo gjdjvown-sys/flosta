@@ -13,9 +13,10 @@ import {
   runTransaction,
   update,
 } from '../lib/firebase';
+import { useAppPreferences } from '../lib/preferences';
 import { FlostaUser, SavedSession } from '../types';
 import { Avatar, UserNameBadge } from './Avatar';
-import { CloseIcon, FlostaBrandMark } from './Icons';
+import { CloseIcon, FlostaBrandMark, GlobeIcon, MoonIcon, SunIcon } from './Icons';
 
 interface AuthScreenProps {
   onSuccess: (user: FlostaUser, sessionToken?: string) => void;
@@ -48,6 +49,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   isModal = false,
   onClose,
 }) => {
+  const { isDark, toggleTheme, lang, toggleLang, tr } = useAppPreferences();
   const [mode, setMode] = useState<'login' | 'signup' | 'recover'>('login');
   const [loginIdentifier, setLoginIdentifier] = useState(initialIdentifier);
   const [fullName, setFullName] = useState('');
@@ -538,37 +540,61 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     <div
       className={`${
         isModal
-          ? 'fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-4 overflow-y-auto'
-          : 'min-h-screen bg-black flex flex-col items-center justify-center px-4 py-10'
+          ? 'fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4 overflow-y-auto overscroll-y-contain'
+          : 'h-[100dvh] w-full overflow-y-auto overscroll-y-contain bg-zinc-50 dark:bg-black flex flex-col items-center px-4 py-8'
       }`}
     >
-      <div className="w-full max-w-[420px] bg-zinc-950 border border-zinc-800 rounded-2xl p-6 sm:p-8 relative">
-        {isModal && onClose && (
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="إغلاق"
-            className="absolute top-4 left-4 min-h-[40px] min-w-[40px] flex items-center justify-center rounded-full text-zinc-400 hover:text-white hover:bg-zinc-900 transition-colors"
-          >
-            <CloseIcon className="w-5 h-5" />
-          </button>
-        )}
+      <div className={`${isModal ? '' : 'my-auto '}w-full max-w-[420px] bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded-2xl p-6 sm:p-8 relative shadow-xl`}>
+        <div className="flex items-center justify-between gap-2 mb-4">
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={toggleTheme}
+              aria-label={tr('تبديل المظهر', 'Toggle theme')}
+              className="h-8 px-2.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 hover:bg-zinc-200 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-zinc-800 text-[11px] font-semibold text-zinc-700 dark:text-zinc-200 flex items-center gap-1.5 transition-colors"
+            >
+              {isDark ? <SunIcon className="w-3.5 h-3.5 text-amber-400" /> : <MoonIcon className="w-3.5 h-3.5 text-sky-500" />}
+              <span>{isDark ? tr('فاتح', 'Light') : tr('داكن', 'Dark')}</span>
+            </button>
+            <button
+              type="button"
+              onClick={toggleLang}
+              className="h-8 px-2.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 hover:bg-zinc-200 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-zinc-800 text-[11px] font-semibold text-zinc-700 dark:text-zinc-200 flex items-center gap-1.5 transition-colors"
+            >
+              <GlobeIcon className="w-3.5 h-3.5 text-[#0095F6]" />
+              <span>{lang === 'ar' ? 'English' : 'العربية'}</span>
+            </button>
+          </div>
+
+          {isModal && onClose && (
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label={tr('إغلاق', 'Close')}
+              className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-full text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white hover:bg-zinc-100 dark:hover:bg-zinc-900 transition-colors"
+            >
+              <CloseIcon className="w-5 h-5" />
+            </button>
+          )}
+        </div>
 
         <div className="flex flex-col items-center text-center mb-6">
-          <div className="w-12 h-12 rounded-2xl bg-zinc-900 border border-zinc-800 flex items-center justify-center text-white mb-3">
+          <div className="w-12 h-12 rounded-2xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 flex items-center justify-center text-zinc-900 dark:text-white mb-3">
             <FlostaBrandMark className="w-7 h-7" />
           </div>
-          <h1 className="text-2xl font-display font-bold tracking-tight text-white">فلوستا · Flosta</h1>
-          <p className="text-xs text-zinc-400 mt-1">
+          <h1 className="text-2xl font-display font-bold tracking-tight text-zinc-900 dark:text-white">
+            {tr('فلوستا · Flosta', 'Flosta')}
+          </h1>
+          <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1">
             {mode === 'login'
-              ? 'سجل الدخول عبر اسم المستخدم أو Gmail أو رقم الجوال'
+              ? tr('سجل الدخول عبر اسم المستخدم أو Gmail أو رقم الجوال', 'Sign in with username, Gmail, or phone number')
               : mode === 'signup'
-              ? 'أنشئ حسابك واربطه بجيميل أو رقم جوال لضمان استرجاعه'
-              : 'استرجع حسابك فوراً عبر بريد Gmail أو رقم الجوال المسجل'}
+              ? tr('أنشئ حسابك واربطه بجيميل أو رقم جوال لضمان استرجاعه', 'Create your account and link Gmail or phone for recovery')
+              : tr('استرجع حسابك فوراً عبر بريد Gmail أو رقم الجوال المسجل', 'Recover your account using your registered Gmail or phone')}
           </p>
         </div>
 
-        <div className="grid grid-cols-2 gap-1 p-1 bg-zinc-900 rounded-xl mb-5 border border-zinc-800/80">
+        <div className="grid grid-cols-2 gap-1 p-1 bg-zinc-100 dark:bg-zinc-900 rounded-xl mb-5 border border-zinc-200 dark:border-zinc-800/80">
           <button
             type="button"
             onClick={() => {
@@ -578,11 +604,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             }}
             className={`py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
               mode === 'login' || mode === 'recover'
-                ? 'bg-zinc-800 text-white'
-                : 'text-zinc-400 hover:text-zinc-200'
+                ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-white shadow-sm'
+                : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200'
             }`}
           >
-            تسجيل الدخول
+            {tr('تسجيل الدخول', 'Log In')}
           </button>
           <button
             type="button"
@@ -592,52 +618,63 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               setSuccessMsg('');
             }}
             className={`py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
-              mode === 'signup' ? 'bg-zinc-800 text-white' : 'text-zinc-400 hover:text-zinc-200'
+              mode === 'signup'
+                ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-white shadow-sm'
+                : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200'
             }`}
           >
-            حساب جديد
+            {tr('حساب جديد', 'Sign Up')}
           </button>
         </div>
 
         {pendingOfficialUser ? (
           <form onSubmit={handleClaimOfficialPassword} className="space-y-3.5">
-            <div className="p-3.5 rounded-xl bg-sky-500/10 border border-sky-500/30 text-right space-y-1">
-              <p className="text-xs font-bold text-sky-300">إعداد الحماية الأولية للحسابات الرسمية</p>
-              <p className="text-[11px] text-zinc-300 leading-relaxed">
-                لم يتم تعيين كلمة مرور الحماية للحسابات الرسمية بعد. اختر كلمة مرور قوية (8 أحرف على الأقل) لتفعيل الحساب الرسمي المحمي.
+            <div className="p-3.5 rounded-xl bg-sky-500/10 border border-sky-500/30 text-start space-y-1">
+              <p className="text-xs font-bold text-sky-600 dark:text-sky-300">
+                {tr('إعداد الحماية الأولية للحسابات الرسمية', 'Official Account Security Setup')}
+              </p>
+              <p className="text-[11px] text-zinc-600 dark:text-zinc-300 leading-relaxed">
+                {tr(
+                  'لم يتم تعيين كلمة مرور الحماية للحسابات الرسمية بعد. اختر كلمة مرور قوية (8 أحرف على الأقل) لتفعيل الحساب الرسمي المحمي.',
+                  'Set a strong password (8+ characters) to protect and activate this official account.'
+                )}
               </p>
             </div>
 
             <div>
-              <label className="block text-xs text-zinc-400 mb-1.5">كلمة المرور الرسمية الجديدة</label>
+              <label className="block text-xs text-zinc-500 dark:text-zinc-400 mb-1.5">
+                {tr('كلمة المرور الرسمية الجديدة', 'New Official Password')}
+              </label>
               <input
                 type="password"
                 autoComplete="new-password"
                 dir="ltr"
                 value={officialClaimPassword}
                 onChange={(e) => setOfficialClaimPassword(e.target.value)}
-                placeholder="8 أحرف على الأقل"
+                placeholder={tr('8 أحرف على الأقل', 'At least 8 characters')}
                 required
-                className="w-full h-11 px-3.5 rounded-xl bg-zinc-900 border border-zinc-800 text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-sky-500 text-left"
+                className="w-full h-11 px-3.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-sm text-zinc-900 dark:text-white placeholder:text-zinc-500 focus:outline-none focus:border-sky-500 text-left"
               />
             </div>
 
             <div>
-              <label className="block text-xs text-zinc-400 mb-1.5">تأكيد كلمة المرور الرسمية</label>
+              <label className="block text-xs text-zinc-500 dark:text-zinc-400 mb-1.5">
+                {tr('تأكيد كلمة المرور الرسمية', 'Confirm Official Password')}
+              </label>
               <input
                 type="password"
                 autoComplete="new-password"
                 dir="ltr"
                 value={officialClaimConfirm}
                 onChange={(e) => setOfficialClaimConfirm(e.target.value)}
-                placeholder="أعد كتابة كلمة المرور"
+                placeholder={tr('أعد كتابة كلمة المرور', 'Re-enter password')}
                 required
-                className="w-full h-11 px-3.5 rounded-xl bg-zinc-900 border border-zinc-800 text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-sky-500 text-left"
+                className="w-full h-11 px-3.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-sm text-zinc-900 dark:text-white placeholder:text-zinc-500 focus:outline-none focus:border-sky-500 text-left"
               />
             </div>
 
             {error && (
-              <p className="text-xs text-rose-400 bg-rose-500/10 border border-rose-500/20 rounded-xl px-3 py-2.5">
+              <p className="text-xs text-rose-500 dark:text-rose-400 bg-rose-500/10 border border-rose-500/20 rounded-xl px-3 py-2.5">
                 {error}
               </p>
             )}
@@ -647,7 +684,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               disabled={loading}
               className="w-full h-11 rounded-xl bg-[#0095F6] hover:bg-[#1877F2] disabled:opacity-60 text-white text-sm font-semibold transition-colors"
             >
-              {loading ? 'جاري التفعيل...' : 'حفظ كلمة المرور والدخول'}
+              {loading ? tr('جاري التفعيل...', 'Activating...') : tr('حفظ كلمة المرور والدخول', 'Save Password & Enter')}
             </button>
 
             <button
@@ -656,9 +693,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 setPendingOfficialUser(null);
                 setError('');
               }}
-              className="w-full text-center text-xs text-zinc-400 hover:text-white pt-1"
+              className="w-full text-center text-xs text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white pt-1"
             >
-              إلغاء والعودة
+              {tr('إلغاء والعودة', 'Cancel')}
             </button>
           </form>
         ) : mode === 'recover' ? (
@@ -666,8 +703,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             {!recoveredUser ? (
               <form onSubmit={handleFindRecoveryAccount} className="space-y-3.5">
                 <div>
-                  <label className="block text-xs text-zinc-400 mb-1.5">
-                    البريد الإلكتروني (Gmail) أو رقم الجوال المسجل
+                  <label className="block text-xs text-zinc-500 dark:text-zinc-400 mb-1.5">
+                    {tr('البريد الإلكتروني (Gmail) أو رقم الجوال المسجل', 'Registered Gmail or Phone Number')}
                   </label>
                   <input
                     type="text"
@@ -676,12 +713,12 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     onChange={(e) => setRecoveryInput(e.target.value)}
                     placeholder="example@gmail.com / +963..."
                     required
-                    className="w-full h-11 px-3.5 rounded-xl bg-zinc-900 border border-zinc-800 text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-sky-500 text-left"
+                    className="w-full h-11 px-3.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-sm text-zinc-900 dark:text-white placeholder:text-zinc-500 focus:outline-none focus:border-sky-500 text-left"
                   />
                 </div>
 
                 {error && (
-                  <p className="text-xs text-rose-400 bg-rose-500/10 border border-rose-500/20 rounded-xl px-3 py-2.5">
+                  <p className="text-xs text-rose-500 dark:text-rose-400 bg-rose-500/10 border border-rose-500/20 rounded-xl px-3 py-2.5">
                     {error}
                   </p>
                 )}
@@ -691,34 +728,42 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   disabled={loading}
                   className="w-full h-11 rounded-xl bg-[#0095F6] hover:bg-[#1877F2] disabled:opacity-60 text-white text-sm font-semibold transition-colors"
                 >
-                  {loading ? 'جاري البحث...' : 'البحث عن الحساب'}
+                  {loading ? tr('جاري البحث...', 'Searching...') : tr('البحث عن الحساب', 'Find Account')}
                 </button>
               </form>
             ) : (
               <form onSubmit={handleResetPassword} className="space-y-3.5">
-                <div className="p-3 rounded-xl bg-zinc-900 border border-zinc-800 flex items-center justify-between gap-3">
-                  <div className="min-w-0 text-right">
-                    <p className="text-xs font-bold text-white truncate">تم التحقق من وسيلة التواصل</p>
-                    <p className="text-[11px] text-zinc-400 truncate">أكمل تأكيد هويتك لإعادة تعيين كلمة المرور</p>
+                <div className="p-3 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-3">
+                  <div className="min-w-0 text-start">
+                    <p className="text-xs font-bold text-zinc-900 dark:text-white truncate">
+                      {tr('تم التحقق من وسيلة التواصل', 'Contact verified')}
+                    </p>
+                    <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
+                      {tr('أكمل تأكيد هويتك لإعادة تعيين كلمة المرور', 'Confirm your identity to reset your password')}
+                    </p>
                   </div>
                 </div>
 
-                {successMsg && <p className="text-xs text-emerald-400">{successMsg}</p>}
+                {successMsg && <p className="text-xs text-emerald-600 dark:text-emerald-400">{successMsg}</p>}
 
                 <div>
-                  <label className="block text-xs text-zinc-400 mb-1.5">تأكيد الاسم الكامل المسجل</label>
+                  <label className="block text-xs text-zinc-500 dark:text-zinc-400 mb-1.5">
+                    {tr('تأكيد الاسم الكامل المسجل', 'Confirm Registered Full Name')}
+                  </label>
                   <input
                     type="text"
                     value={recoveryFullNameCheck}
                     onChange={(e) => setRecoveryFullNameCheck(e.target.value)}
-                    placeholder="أدخل الاسم الكامل للحساب"
+                    placeholder={tr('أدخل الاسم الكامل للحساب', 'Enter account full name')}
                     required
-                    className="w-full h-11 px-3.5 rounded-xl bg-zinc-900 border border-zinc-800 text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-sky-500"
+                    className="w-full h-11 px-3.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-sm text-zinc-900 dark:text-white placeholder:text-zinc-500 focus:outline-none focus:border-sky-500"
                   />
                 </div>
 
                 <div>
-                  <label className="block text-xs text-zinc-400 mb-1.5">كلمة المرور الجديدة</label>
+                  <label className="block text-xs text-zinc-500 dark:text-zinc-400 mb-1.5">
+                    {tr('كلمة المرور الجديدة', 'New Password')}
+                  </label>
                   <input
                     type="password"
                     autoComplete="new-password"
@@ -727,12 +772,12 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     onChange={(e) => setNewRecoveryPassword(e.target.value)}
                     placeholder="••••••••"
                     required
-                    className="w-full h-11 px-3.5 rounded-xl bg-zinc-900 border border-zinc-800 text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-sky-500 text-left"
+                    className="w-full h-11 px-3.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-sm text-zinc-900 dark:text-white placeholder:text-zinc-500 focus:outline-none focus:border-sky-500 text-left"
                   />
                 </div>
 
                 {error && (
-                  <p className="text-xs text-rose-400 bg-rose-500/10 border border-rose-500/20 rounded-xl px-3 py-2.5">
+                  <p className="text-xs text-rose-500 dark:text-rose-400 bg-rose-500/10 border border-rose-500/20 rounded-xl px-3 py-2.5">
                     {error}
                   </p>
                 )}
@@ -742,7 +787,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   disabled={loading}
                   className="w-full h-11 rounded-xl bg-[#0095F6] hover:bg-[#1877F2] disabled:opacity-60 text-white text-sm font-semibold transition-colors"
                 >
-                  {loading ? 'جاري التحديث...' : 'تعيين كلمة المرور والدخول'}
+                  {loading ? tr('جاري التحديث...', 'Updating...') : tr('تعيين كلمة المرور والدخول', 'Reset Password & Sign In')}
                 </button>
               </form>
             )}
@@ -755,17 +800,17 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 setError('');
                 setSuccessMsg('');
               }}
-              className="w-full text-center text-xs text-zinc-400 hover:text-white pt-1"
+              className="w-full text-center text-xs text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white pt-1"
             >
-              العودة إلى تسجيل الدخول
+              {tr('العودة إلى تسجيل الدخول', 'Back to Log In')}
             </button>
           </div>
         ) : (
           <form onSubmit={handleSubmit} className="space-y-3.5">
             {mode === 'login' ? (
               <div>
-                <label className="block text-xs text-zinc-400 mb-1.5">
-                  اسم المستخدم، البريد الإلكتروني (Gmail)، أو رقم الجوال
+                <label className="block text-xs text-zinc-500 dark:text-zinc-400 mb-1.5">
+                  {tr('اسم المستخدم، البريد الإلكتروني (Gmail)، أو رقم الجوال', 'Username, Gmail, or Phone Number')}
                 </label>
                 <input
                   type="text"
@@ -774,33 +819,35 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   onChange={(e) => setLoginIdentifier(e.target.value)}
                   placeholder="@username / gmail / +963..."
                   required
-                  className="w-full h-11 px-3.5 rounded-xl bg-zinc-900 border border-zinc-800 text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-sky-500 text-left"
+                  className="w-full h-11 px-3.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-sm text-zinc-900 dark:text-white placeholder:text-zinc-500 focus:outline-none focus:border-sky-500 text-left"
                 />
               </div>
             ) : (
               <>
                 <div>
-                  <label className="block text-xs text-zinc-400 mb-1.5">الاسم الكامل</label>
+                  <label className="block text-xs text-zinc-500 dark:text-zinc-400 mb-1.5">
+                    {tr('الاسم الكامل', 'Full Name')}
+                  </label>
                   <input
                     type="text"
                     value={fullName}
                     onChange={(e) => setFullName(e.target.value)}
-                    placeholder="مثال: كريم المنصور"
+                    placeholder={tr('مثال: كريم المنصور', 'e.g. Kareem Mansour')}
                     required
-                    className="w-full h-11 px-3.5 rounded-xl bg-zinc-900 border border-zinc-800 text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-sky-500"
+                    className="w-full h-11 px-3.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-sm text-zinc-900 dark:text-white placeholder:text-zinc-500 focus:outline-none focus:border-sky-500"
                   />
                 </div>
 
                 <div>
                   <div className="flex items-center justify-between mb-1.5">
-                    <label className="text-xs text-zinc-400">اسم المستخدم</label>
+                    <label className="text-xs text-zinc-500 dark:text-zinc-400">{tr('اسم المستخدم', 'Username')}</label>
                     {usernameAvailable !== null && (
                       <span
                         className={`text-[11px] font-medium ${
-                          usernameAvailable ? 'text-emerald-400' : 'text-rose-400'
+                          usernameAvailable ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-500 dark:text-rose-400'
                         }`}
                       >
-                        {usernameAvailable ? 'متاح للتسجيل' : 'محجوز مسبقاً'}
+                        {usernameAvailable ? tr('متاح للتسجيل', 'Available') : tr('محجوز مسبقاً', 'Already taken')}
                       </span>
                     )}
                   </div>
@@ -816,15 +863,15 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                       }}
                       placeholder="username"
                       required
-                      className="w-full h-11 pl-3.5 pr-8 rounded-xl bg-zinc-900 border border-zinc-800 text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-sky-500 text-left"
+                      className="w-full h-11 pl-3.5 pr-8 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-sm text-zinc-900 dark:text-white placeholder:text-zinc-500 focus:outline-none focus:border-sky-500 text-left"
                     />
                     <span className="absolute right-3 top-1/2 -translate-y-1/2 text-zinc-500 text-sm">@</span>
                   </div>
                 </div>
 
                 <div>
-                  <label className="block text-xs text-zinc-400 mb-1.5">
-                    البريد الإلكتروني (Gmail) للاسترجاع
+                  <label className="block text-xs text-zinc-500 dark:text-zinc-400 mb-1.5">
+                    {tr('البريد الإلكتروني (Gmail) للاسترجاع', 'Recovery Gmail')}
                   </label>
                   <input
                     type="email"
@@ -832,13 +879,13 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
                     placeholder="name@gmail.com"
-                    className="w-full h-11 px-3.5 rounded-xl bg-zinc-900 border border-zinc-800 text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-sky-500 text-left"
+                    className="w-full h-11 px-3.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-sm text-zinc-900 dark:text-white placeholder:text-zinc-500 focus:outline-none focus:border-sky-500 text-left"
                   />
                 </div>
 
                 <div>
-                  <label className="block text-xs text-zinc-400 mb-1.5">
-                    رقم الجوال (بديل أو إضافي للاسترجاع)
+                  <label className="block text-xs text-zinc-500 dark:text-zinc-400 mb-1.5">
+                    {tr('رقم الجوال (بديل أو إضافي للاسترجاع)', 'Phone Number (optional recovery)')}
                   </label>
                   <input
                     type="tel"
@@ -846,14 +893,16 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     value={phone}
                     onChange={(e) => setPhone(e.target.value)}
                     placeholder="+9639XXXXXXXX"
-                    className="w-full h-11 px-3.5 rounded-xl bg-zinc-900 border border-zinc-800 text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-sky-500 text-left"
+                    className="w-full h-11 px-3.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-sm text-zinc-900 dark:text-white placeholder:text-zinc-500 focus:outline-none focus:border-sky-500 text-left"
                   />
                 </div>
               </>
             )}
 
             <div>
-              <label className="block text-xs text-zinc-400 mb-1.5">كلمة المرور</label>
+              <label className="block text-xs text-zinc-500 dark:text-zinc-400 mb-1.5">
+                {tr('كلمة المرور', 'Password')}
+              </label>
               <input
                 type="password"
                 autoComplete={mode === 'signup' ? 'new-password' : 'current-password'}
@@ -862,26 +911,28 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="••••••••"
                 required
-                className="w-full h-11 px-3.5 rounded-xl bg-zinc-900 border border-zinc-800 text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-sky-500 text-left"
+                className="w-full h-11 px-3.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-sm text-zinc-900 dark:text-white placeholder:text-zinc-500 focus:outline-none focus:border-sky-500 text-left"
               />
             </div>
 
             {mode === 'signup' && (
               <div>
-                <label className="block text-xs text-zinc-400 mb-1.5">كود الدعوة (اختياري)</label>
+                <label className="block text-xs text-zinc-500 dark:text-zinc-400 mb-1.5">
+                  {tr('كود الدعوة (اختياري)', 'Invite Code (optional)')}
+                </label>
                 <input
                   type="text"
                   dir="ltr"
                   value={inviteCode}
                   onChange={(e) => setInviteCode(e.target.value)}
                   placeholder="FL-XXXX"
-                  className="w-full h-11 px-3.5 rounded-xl bg-zinc-900 border border-zinc-800 text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-sky-500 text-left"
+                  className="w-full h-11 px-3.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-sm text-zinc-900 dark:text-white placeholder:text-zinc-500 focus:outline-none focus:border-sky-500 text-left"
                 />
               </div>
             )}
 
             {error && (
-              <p className="text-xs text-rose-400 bg-rose-500/10 border border-rose-500/20 rounded-xl px-3 py-2.5 leading-relaxed">
+              <p className="text-xs text-rose-500 dark:text-rose-400 bg-rose-500/10 border border-rose-500/20 rounded-xl px-3 py-2.5 leading-relaxed">
                 {error}
               </p>
             )}
@@ -892,10 +943,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               className="w-full h-11 rounded-xl bg-[#0095F6] hover:bg-[#1877F2] disabled:opacity-60 text-white text-sm font-semibold transition-colors cursor-pointer"
             >
               {loading
-                ? 'جاري التحقق...'
+                ? tr('جاري التحقق...', 'Verifying...')
                 : mode === 'login'
-                ? 'تسجيل الدخول'
-                : 'إنشاء الحساب'}
+                ? tr('تسجيل الدخول', 'Log In')
+                : tr('إنشاء الحساب', 'Create Account')}
             </button>
 
             {mode === 'login' && (
@@ -908,15 +959,17 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 }}
                 className="w-full text-center text-xs text-[#0095F6] hover:underline pt-1"
               >
-                فقدت بياناتك؟ استرجاع الحساب عبر Gmail أو رقم الجوال
+                {tr('فقدت بياناتك؟ استرجاع الحساب عبر Gmail أو رقم الجوال', 'Forgot password? Recover via Gmail or phone')}
               </button>
             )}
           </form>
         )}
 
         {savedAccounts.length > 0 && !pendingOfficialUser && (
-          <div className="mt-6 pt-5 border-t border-zinc-800/80">
-            <p className="text-xs text-zinc-400 mb-3">الحسابات المحفوظة على هذا الجهاز (دخول سريع بلمسة واحدة)</p>
+          <div className="mt-6 pt-5 border-t border-zinc-200 dark:border-zinc-800/80">
+            <p className="text-xs text-zinc-500 dark:text-zinc-400 mb-3">
+              {tr('الحسابات المحفوظة على هذا الجهاز (دخول سريع بلمسة واحدة)', 'Saved accounts on this device (one-tap login)')}
+            </p>
             <div className="space-y-2">
               {savedAccounts.map((acc) => (
                 <button
@@ -932,16 +985,18 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     setPassword('');
                     setError('');
                   }}
-                  className="w-full flex items-center justify-between p-2.5 rounded-xl bg-zinc-900/70 hover:bg-zinc-900 border border-zinc-800/80 transition-colors"
+                  className="w-full flex items-center justify-between p-2.5 rounded-xl bg-zinc-50 dark:bg-zinc-900/70 hover:bg-zinc-100 dark:hover:bg-zinc-900 border border-zinc-200 dark:border-zinc-800/80 transition-colors"
                 >
                   <div className="flex items-center gap-3 min-w-0">
                     <Avatar src={acc.avatar} name={acc.fullName} size="sm" />
-                    <div className="text-right min-w-0">
-                      <UserNameBadge name={acc.fullName} verified={acc.verified} className="text-xs font-semibold text-white" />
-                      <p className="text-[11px] text-zinc-400 truncate" dir="ltr">@{acc.username}</p>
+                    <div className="text-start min-w-0">
+                      <UserNameBadge name={acc.fullName} verified={acc.verified} className="text-xs font-semibold text-zinc-900 dark:text-white" />
+                      <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate" dir="ltr">@{acc.username}</p>
                     </div>
                   </div>
-                  <span className="text-xs font-semibold text-[#0095F6] shrink-0">دخول سريع</span>
+                  <span className="text-xs font-semibold text-[#0095F6] shrink-0">
+                    {tr('دخول سريع', 'Quick Login')}
+                  </span>
                 </button>
               ))}
             </div>

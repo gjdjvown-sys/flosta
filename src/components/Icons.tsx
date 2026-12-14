@@ -19,6 +19,28 @@ export const FlostaBrandMark: React.FC<{ className?: string }> = ({ className = 
   </svg>
 );
 
+export const FlostaAppIcon: React.FC<{ className?: string }> = ({ className = 'w-16 h-16' }) => (
+  <svg viewBox="0 0 512 512" fill="none" className={className} aria-hidden="true">
+    <defs>
+      <linearGradient id="flostaIconGrad" x1="48" y1="464" x2="464" y2="48" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stopColor="#4C1D95" />
+        <stop offset="52%" stopColor="#D91F88" />
+        <stop offset="100%" stopColor="#FF6B1A" />
+      </linearGradient>
+    </defs>
+    <rect x="0" y="0" width="512" height="512" rx="116" fill="url(#flostaIconGrad)" />
+    <rect x="102" y="102" width="308" height="308" rx="76" stroke="#FFFFFF" strokeWidth="26" />
+    <line x1="108" y1="186" x2="404" y2="186" stroke="#FFFFFF" strokeWidth="22" strokeLinecap="round" />
+    <line x1="184" y1="106" x2="218" y2="184" stroke="#FFFFFF" strokeWidth="22" strokeLinecap="round" />
+    <line x1="292" y1="106" x2="326" y2="184" stroke="#FFFFFF" strokeWidth="22" strokeLinecap="round" />
+    <path
+      d="M206 356V230C206 222.268 212.268 216 220 216H326C334.837 216 342 223.163 342 232C342 240.837 334.837 248 326 248H240V278H304C312.837 278 320 285.163 320 294C320 302.837 312.837 310 304 310H240V356C240 365.941 231.941 374 222 374C212.059 374 206 365.941 206 356Z"
+      fill="#FFFFFF"
+    />
+    <circle cx="348" cy="346" r="14" fill="#FFFFFF" fillOpacity="0.92" />
+  </svg>
+);
+
 export const VerifiedBadge: React.FC<{ className?: string }> = ({ className = 'w-4 h-4' }) => (
   <svg viewBox="0 0 24 24" className={className} aria-label="موثق">
     <path
@@ -219,7 +241,7 @@ export const CloseIcon: React.FC<IconProps> = ({ className = 'w-5 h-5' }) => (
 );
 
 export const BackArrowIcon: React.FC<IconProps> = ({ className = 'w-5 h-5' }) => (
-  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" className={className}>
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" className={`${className} ltr:rotate-180`}>
     <path strokeLinecap="round" strokeLinejoin="round" d="M9 5l7 7-7 7" />
   </svg>
 );
@@ -238,5 +260,36 @@ export const EyeIcon: React.FC<IconProps> = ({ className = 'w-4 h-4' }) => (
       d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12s-3.5 6.5-9.5 6.5S2.5 12 2.5 12z"
     />
     <circle cx="12" cy="12" r="2.75" />
+  </svg>
+);
+
+export const LockIcon: React.FC<IconProps> = ({ className = 'w-4 h-4' }) => (
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" className={className}>
+    <rect x="4.5" y="10.5" width="15" height="10" rx="2.5" />
+    <path strokeLinecap="round" strokeLinejoin="round" d="M8 10.5V7.5a4 4 0 118 0v3" />
+  </svg>
+);
+
+export const SunIcon: React.FC<IconProps> = ({ className = 'w-5 h-5' }) => (
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className={className}>
+    <circle cx="12" cy="12" r="4" />
+    <path strokeLinecap="round" d="M12 2.5v2.2M12 19.3v2.2M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6" />
+  </svg>
+);
+
+export const MoonIcon: React.FC<IconProps> = ({ className = 'w-5 h-5' }) => (
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className={className}>
+    <path
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      d="M20.4 14.8A8.5 8.5 0 019.2 3.6a8.5 8.5 0 1011.2 11.2z"
+    />
+  </svg>
+);
+
+export const GlobeIcon: React.FC<IconProps> = ({ className = 'w-5 h-5' }) => (
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className={className}>
+    <circle cx="12" cy="12" r="9" />
+    <path strokeLinecap="round" d="M3 12h18M12 3a14 14 0 010 18M12 3a14 14 0 000 18" />
   </svg>
 );

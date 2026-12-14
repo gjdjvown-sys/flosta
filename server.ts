@@ -931,6 +931,153 @@ app.post('/api/support/chat', aiLimiter, resolveChatActor, async (req: Authentic
   }
 });
 
+app.post('/api/flosta-ai/reel', aiLimiter, resolveChatActor, async (req: AuthenticatedRequest, res) => {
+  const { category = 'abu_sarhan', topic = '' } = req.body ?? {};
+  const allowedCats = new Set(['abu_sarhan', 'couples', 'comedy', 'witty']);
+  const cleanCat = allowedCats.has(String(category)) ? String(category) : 'abu_sarhan';
+  const cleanTopic = typeof topic === 'string' ? topic.trim().slice(0, 240) : '';
+
+  const fallbackByCategory: Record<
+    string,
+    {
+      speakerA: string;
+      lineA: string;
+      speakerB: string;
+      lineB: string;
+      punchline: string;
+      emoji: string;
+      caption: string;
+    }
+  > = {
+    abu_sarhan: {
+      speakerA: 'أم سرحان',
+      lineA: cleanTopic
+        ? `أبو سرحان، شو رأيك بموضوع "${cleanTopic}" اللي الكل يحكي فيه؟`
+        : 'أبو سرحان، الجيران اشتروا قهوة فاخرة من أغلى كافيه!',
+      speakerB: 'أبو سرحان',
+      lineB: 'القهوة اللي بالبيت تسوى مية كافيه.. المهم راحة الجيب والبال يا أم سرحان!',
+      punchline: 'توقيع أبو سرحان: القناعة كنز والضحك مجاني 😂☕',
+      emoji: '🧔',
+      caption: cleanTopic
+        ? `سوالف أبو سرحان حول ${cleanTopic} 😂 #ابو_سرحان #ضحك`
+        : 'موقف جديد من سوالف أبو سرحان 😂☕ #ابو_سرحان',
+    },
+    couples: {
+      speakerA: 'الزوجة',
+      lineA: cleanTopic
+        ? `حبيبي بدنا نحكي جد شوية عن "${cleanTopic}"!`
+        : 'حبيبي، إنت متأكد ما نسيت شيء مهم اليوم؟',
+      speakerB: 'الزوج',
+      lineB: 'أكيد متذكر! بس ممكن تلميح صغير جداً من باب التأكد؟',
+      punchline: 'الزوجة تبتسم بنظرة التحقيق الكبرى 😅💍',
+      emoji: '💑',
+      caption: cleanTopic
+        ? `موقف زوجي مضحك عن ${cleanTopic} 😂 #زوجين #ضحك`
+        : 'أشهر سؤال يرفع ضربات قلب الزوج 😂💍 #مواقف_زوجية',
+    },
+    comedy: {
+      speakerA: 'أنا بكل ثقة',
+      lineA: cleanTopic
+        ? `اليوم رح أخلص موضوع "${cleanTopic}" في 10 دقايق فقط!`
+        : 'اليوم بنام بدري وبصحى نشيط مثل المليارديرات!',
+      speakerB: 'الواقع بعد ساعتين',
+      lineB: 'قاعد أتفرج على ريلزات فلوستا وأضحك من قلبي!',
+      punchline: 'الحياة أحلى لما تضحك عليها وتكمل 😂⚡',
+      emoji: '🤣',
+      caption: cleanTopic
+        ? `موقف مضحك عن ${cleanTopic} 🤣 #مضحك #فلوستا`
+        : 'خطط الحماس مقابل الواقع الكوميدي 🤣⚡ #ضحك',
+    },
+    witty: {
+      speakerA: 'طريفة ذكية',
+      lineA: cleanTopic
+        ? `أجمل ما في "${cleanTopic}" إنه يثبتلك حكمة عجيبة...`
+        : 'الذكاء الحقيقي مو إنك ترد على كل كلمة...',
+      speakerB: 'الخلاصة',
+      lineB: 'الذكاء إنك تبتسم وتاخذ الموقف بروح خفيفة وتكمل يومك!',
+      punchline: 'ابتسامة رايقة تقفل أي نقاش ✨👑',
+      emoji: '✨',
+      caption: cleanTopic
+        ? `حكمة طريفة عن ${cleanTopic} ✨ #طرائف #حكم`
+        : 'حكمة ساخرة بلمسة ذكاء اصطناعي ✨👑 #طرائف',
+    },
+  };
+
+  try {
+    const ai = getAiClient();
+    if (!ai) {
+      res.json({ ...fallbackByCategory[cleanCat], category: cleanCat, source: 'built-in' });
+      return;
+    }
+
+    const catDesc =
+      cleanCat === 'abu_sarhan'
+        ? 'سوالف أبو سرحان وأم سرحان (حوار عربي كوميدي شعبي ظريف)'
+        : cleanCat === 'couples'
+        ? 'مواقف الزوج والزوجة المضحكة واللطيفة في الحياة اليومية'
+        : cleanCat === 'comedy'
+        ? 'موقف يومي مضحك وخفيف للشباب والبنات'
+        : 'طريفة أو حكمة ساخرة ذكية وقصف جبهة لطيف';
+
+    const response = await generateWithFallback(ai, {
+      contents: `أنشئ سكريبت ريلز عربي قصير وخفيف ومضحك جداً من فئة: ${catDesc}.${
+        cleanTopic ? ` الموضوع المطلوب: "${cleanTopic}".` : ''
+      } اجعله طبيعياً، محترماً، وممتعاً كريلز تيك توك وإنستغرام.`,
+      systemInstruction:
+        'أنت كاتب كوميدي عربي مبدع لتطبيق فلوستا. أخرج حواراً قصيراً (سطرين حوار + قفلة مضحكة + كابشن قصير مع هاشتاقات). لا تكتب أي أكواد برمجية.',
+      jsonSchema: {
+        type: Type.OBJECT,
+        properties: {
+          speakerA: { type: Type.STRING, description: 'اسم المتحدث الأول (مثال: أم سرحان أو الزوجة)' },
+          lineA: { type: Type.STRING, description: 'جملة المتحدث الأول القصيرة والطريفة' },
+          speakerB: { type: Type.STRING, description: 'اسم المتحدث الثاني (مثال: أبو سرحان أو الزوج)' },
+          lineB: { type: Type.STRING, description: 'جملة المتحدث الثاني القصيرة والمضحكة' },
+          punchline: { type: Type.STRING, description: 'قفلة المشهد المضحكة في سطر واحد مع إيموجي' },
+          emoji: { type: Type.STRING, description: 'Single representative emoji' },
+          caption: { type: Type.STRING, description: 'وصف قصير للريلز مع هاشتاق عربي' },
+        },
+        required: ['speakerA', 'lineA', 'speakerB', 'lineB', 'punchline', 'emoji', 'caption'],
+      },
+    });
+
+    const rawText = (response.text ?? '{}')
+      .trim()
+      .replace(/^```(?:json)?/i, '')
+      .replace(/```$/i, '')
+      .trim();
+
+    const parsed = JSON.parse(rawText || '{}') as Partial<{
+      speakerA: string;
+      lineA: string;
+      speakerB: string;
+      lineB: string;
+      punchline: string;
+      emoji: string;
+      caption: string;
+    }>;
+
+    const fb = fallbackByCategory[cleanCat];
+    if (!parsed.lineA?.trim() || !parsed.punchline?.trim()) {
+      res.json({ ...fb, category: cleanCat, source: 'built-in' });
+      return;
+    }
+
+    res.json({
+      category: cleanCat,
+      speakerA: parsed.speakerA?.trim() || fb.speakerA,
+      lineA: parsed.lineA.trim(),
+      speakerB: parsed.speakerB?.trim() || fb.speakerB,
+      lineB: parsed.lineB?.trim() || fb.lineB,
+      punchline: parsed.punchline.trim(),
+      emoji: parsed.emoji?.trim() || fb.emoji,
+      caption: parsed.caption?.trim() || fb.caption,
+      source: 'gemini',
+    });
+  } catch {
+    res.json({ ...fallbackByCategory[cleanCat], category: cleanCat, source: 'built-in' });
+  }
+});
+
 app.post('/api/fcm/dispatch', requireAuth, fcmLimiter, async (req: AuthenticatedRequest, res) => {
   try {
     const { token, title, body, data } = req.body ?? {};

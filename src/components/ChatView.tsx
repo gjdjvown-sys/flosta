@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useBackHandler } from '../lib/backStack';
 import { getAuthHeaders } from '../lib/authSession';
-import { uploadDataUrlToCloudinary, uploadToCloudinary } from '../lib/cloudinary';
+import { getCloudinaryAudioUrl, uploadDataUrlToCloudinary, uploadToCloudinary } from '../lib/cloudinary';
 import {
   db,
   get,
@@ -20,15 +20,19 @@ import { sendPushNotification } from '../services/notifications';
 import {
   CallLogItem,
   ChatMessage,
+  ChatNote,
   ChatThemeId,
   FlostaUser,
   GroupChat,
+  PostItem,
+  ReelSoundTrack,
 } from '../types';
 import { Avatar, UserNameBadge } from './Avatar';
 import {
   BackArrowIcon,
   CloseIcon,
   DownloadIcon,
+  HeartIcon,
   ImageIcon,
   MicIcon,
   PhoneIcon,
@@ -49,6 +53,7 @@ interface ChatViewProps {
   currentUser: FlostaUser;
   users: FlostaUser[];
   usersMap: Record<string, FlostaUser>;
+  reels?: PostItem[];
   callLogs?: CallLogItem[];
   initialPartnerId?: string | null;
   onClose: () => void;
@@ -67,6 +72,7 @@ interface RawChatThread {
   wallpapers?: Record<string, string>;
   mutedBy?: Record<string, boolean>;
   acceptedBy?: Record<string, boolean>;
+  lastReadAt?: Record<string, number>;
 }
 
 const CHAT_THEMES: Record<
@@ -233,7 +239,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
   currentUser,
   users,
   usersMap,
-  callLogs = [],
+  reels = [],
+  callLogs: _callLogs = [],
   initialPartnerId = null,
   onClose,
   onStartCall,
@@ -244,7 +251,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   onOpenReport,
   onRefreshGlobal,
 }) => {
-  const [sidebarTab, setSidebarTab] = useState<'chats' | 'requests' | 'calls'>('chats');
+  const [sidebarTab, setSidebarTab] = useState<'chats' | 'requests'>('chats');
   const [contactSearch, setContactSearch] = useState('');
 
   // Active conversation: either a 1:1 userId OR a private groupId
@@ -255,6 +262,21 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
   const [chatsMap, setChatsMap] = useState<Record<string, RawChatThread>>({});
   const [groupsMap, setGroupsMap] = useState<Record<string, GroupChat>>({});
+  const [chatNotesMap, setChatNotesMap] = useState<Record<string, ChatNote>>({});
+
+  // Instagram-style 24h Chat Notes Composer, Music & Quick Reply state
+  const [noteModalOpen, setNoteModalOpen] = useState(false);
+  const [noteDraftText, setNoteDraftText] = useState('');
+  const [noteSelectedSound, setNoteSelectedSound] = useState<ReelSoundTrack | null>(null);
+  const [noteSoundPickerOpen, setNoteSoundPickerOpen] = useState(false);
+  const [noteSoundSearch, setNoteSoundSearch] = useState('');
+  const [previewingNoteSoundId, setPreviewingNoteSoundId] = useState<string | null>(null);
+  const [savingNote, setSavingNote] = useState(false);
+  const [activeFriendNote, setActiveFriendNote] = useState<ChatNote | null>(null);
+  const [friendNoteAudioMuted, setFriendNoteAudioMuted] = useState(false);
+  const [noteReplyDraft, setNoteReplyDraft] = useState('');
+  const [sendingNoteReply, setSendingNoteReply] = useState(false);
+  const noteAudioRef = useRef<HTMLAudioElement | null>(null);
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [text, setText] = useState('');
@@ -326,8 +348,14 @@ export const ChatView: React.FC<ChatViewProps> = ({
   useBackHandler(Boolean(activeViewOnceMsg), () => setActiveViewOnceMsg(null));
   useBackHandler(Boolean(pendingMediaDraft), () => setPendingMediaDraft(null));
   useBackHandler(Boolean(actionMsg), () => setActionMsg(null));
+  useBackHandler(sidebarTab === 'requests' && !activeTarget, () => setSidebarTab('chats'));
+  useBackHandler(noteModalOpen, () => {
+    setNoteSoundPickerOpen(false);
+    setNoteModalOpen(false);
+  });
+  useBackHandler(Boolean(activeFriendNote), () => setActiveFriendNote(null));
 
-  // Listen to global chats & groups metadata in RTDB for Message Requests & Private Groups
+  // Listen to global chats, groups & 24h chatNotes metadata in RTDB
   useEffect(() => {
     const unsubChats = onValue(ref(db, 'chats'), (snap) => {
       setChatsMap((snap.val() || {}) as Record<string, RawChatThread>);
@@ -335,9 +363,13 @@ export const ChatView: React.FC<ChatViewProps> = ({
     const unsubGroups = onValue(ref(db, 'groups'), (snap) => {
       setGroupsMap((snap.val() || {}) as Record<string, GroupChat>);
     });
+    const unsubNotes = onValue(ref(db, 'chatNotes'), (snap) => {
+      setChatNotesMap((snap.val() || {}) as Record<string, ChatNote>);
+    });
     return () => {
       unsubChats();
       unsubGroups();
+      unsubNotes();
     };
   }, []);
 
@@ -348,23 +380,48 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const isAiPartner = partnerId === OFFICIAL_IDS.AI;
   const isPartnerBlocked = partner ? Boolean(currentUser.blockedIds?.[partner.id]) : false;
 
-  // Determine whether a DM user belongs in "الطلبات" (Message Requests)
-  const getDmRequestStatus = (other: FlostaUser): { isRequest: boolean; lastAt: number } => {
+  // Friendship check ("أصدقاء" = mutual following)
+  const areUsersFriends = (other: FlostaUser | undefined): boolean => {
+    if (!other) return false;
+    return Boolean(
+      currentUser.followingIds?.[other.id] && other.followingIds?.[currentUser.id]
+    );
+  };
+
+  // Determine whether a DM user belongs in "طلبات المراسلة" (Message Requests)
+  const getDmRequestStatus = (
+    other: FlostaUser
+  ): { isRequest: boolean; lastAt: number; lastPreview: string } => {
     const chatId = getChatId(currentUser.id, other.id);
     const thread = chatsMap[chatId];
     const msgs = thread?.messages ? Object.values(thread.messages) : [];
-    const visibleMsgs = msgs.filter((m) => !m.deletedFor?.[currentUser.id]);
-    const lastAt = visibleMsgs.reduce((max, m) => Math.max(max, m.createdAt || 0), 0);
+    const visibleMsgs = msgs
+      .filter((m) => !m.deletedFor?.[currentUser.id])
+      .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+    const lastMsg = visibleMsgs[visibleMsgs.length - 1];
+    const lastAt = lastMsg?.createdAt || 0;
+    const lastPreview = lastMsg
+      ? lastMsg.text?.trim() ||
+        (lastMsg.sharedPost
+          ? 'شارك معك منشوراً أو ريلز'
+          : lastMsg.videoUrl
+          ? 'أرسل لك مقطع فيديو'
+          : lastMsg.imageUrl
+          ? 'أرسل لك صورة'
+          : lastMsg.audioUrl
+          ? 'أرسل لك رسالة صوتية'
+          : 'رسالة جديدة')
+      : '';
 
-    if (other.isOfficial) return { isRequest: false, lastAt };
-    if (currentUser.followingIds?.[other.id]) return { isRequest: false, lastAt };
-    if (thread?.acceptedBy?.[currentUser.id]) return { isRequest: false, lastAt };
+    if (other.isOfficial) return { isRequest: false, lastAt, lastPreview };
+    if (areUsersFriends(other)) return { isRequest: false, lastAt, lastPreview };
+    if (thread?.acceptedBy?.[currentUser.id]) return { isRequest: false, lastAt, lastPreview };
 
     const iSentAny = visibleMsgs.some((m) => m.senderId === currentUser.id);
-    if (iSentAny) return { isRequest: false, lastAt };
+    if (iSentAny) return { isRequest: false, lastAt, lastPreview };
 
     const theySentAny = visibleMsgs.some((m) => m.senderId === other.id);
-    return { isRequest: theySentAny, lastAt };
+    return { isRequest: theySentAny, lastAt, lastPreview };
   };
 
   const normalizedContactQuery = contactSearch.trim().toLowerCase().replace(/^@+/, '');
@@ -429,17 +486,82 @@ export const ChatView: React.FC<ChatViewProps> = ({
     return Object.values(groupsMap)
       .filter((g) => g.members?.[currentUser.id]?.status === 'requested')
       .filter((g) => {
-        const creator = usersMap[g.creatorId];
-        return !currentUser.blockedIds?.[g.creatorId] && !creator?.isBanned;
+        const inviterId = g.members?.[currentUser.id]?.addedBy || g.creatorId;
+        const inviter = usersMap[inviterId];
+        if (currentUser.blockedIds?.[inviterId] || inviter?.isBanned) return false;
+        if (!normalizedContactQuery) return true;
+        return (
+          g.name.toLowerCase().includes(normalizedContactQuery) ||
+          (inviter?.fullName || '').toLowerCase().includes(normalizedContactQuery) ||
+          (inviter?.username || '').toLowerCase().includes(normalizedContactQuery)
+        );
       })
       .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-  }, [groupsMap, currentUser.id, currentUser.blockedIds, usersMap]);
+  }, [groupsMap, currentUser.id, currentUser.blockedIds, usersMap, normalizedContactQuery]);
 
   const totalRequestsCount = dmRequests.length + myRequestedGroups.length;
   const isViewingDmRequest = Boolean(partner && getDmRequestStatus(partner).isRequest);
   const isViewingGroupRequest = Boolean(
     activeGroup && activeGroup.members?.[currentUser.id]?.status === 'requested'
   );
+
+  // Accurate per-thread unread incoming message counter
+  const countThreadUnread = (
+    msgsRecord?: Record<string, ChatMessage>,
+    lastReadAtMap?: Record<string, number>
+  ): number => {
+    if (!msgsRecord) return 0;
+    const myLastRead = lastReadAtMap?.[currentUser.id] || 0;
+    let count = 0;
+    for (const m of Object.values(msgsRecord)) {
+      if (
+        m &&
+        !m.deletedFor?.[currentUser.id] &&
+        !m.isSystemAlert &&
+        m.senderId !== currentUser.id &&
+        !m.viewedBy?.[currentUser.id] &&
+        (m.createdAt || 0) > myLastRead
+      ) {
+        count += 1;
+      }
+    }
+    return count;
+  };
+
+  // Active 24h Instagram Chat Notes (Own note + followed users)
+  const myActiveNote = useMemo(() => {
+    const note = chatNotesMap[currentUser.id];
+    if (!note || note.expiresAt <= Date.now()) return null;
+    return note;
+  }, [chatNotesMap, currentUser.id]);
+
+  const followedActiveNotes = useMemo(() => {
+    const now = Date.now();
+    return Object.values(chatNotesMap)
+      .filter(
+        (n) =>
+          n &&
+          n.userId !== currentUser.id &&
+          n.expiresAt > now &&
+          Boolean(currentUser.followingIds?.[n.userId]) &&
+          !currentUser.blockedIds?.[n.userId] &&
+          !usersMap[n.userId]?.isBanned &&
+          !usersMap[n.userId]?.blockedIds?.[currentUser.id]
+      )
+      .sort((a, b) => b.createdAt - a.createdAt);
+  }, [chatNotesMap, currentUser.id, currentUser.followingIds, currentUser.blockedIds, usersMap]);
+
+  const primaryUnreadTotal = useMemo(() => {
+    let total = 0;
+    primaryContacts.forEach((u) => {
+      const thread = chatsMap[getChatId(currentUser.id, u.id)];
+      total += countThreadUnread(thread?.messages, thread?.lastReadAt);
+    });
+    myActiveGroups.forEach((grp) => {
+      total += countThreadUnread(grp.messages, grp.lastReadAt);
+    });
+    return total;
+  }, [primaryContacts, myActiveGroups, chatsMap, currentUser.id]);
 
   // Active thread base path
   const threadBasePath = useMemo(() => {
@@ -457,6 +579,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
       }),
       get(ref(db, 'groups')).then((snap) => {
         setGroupsMap((snap.val() || {}) as Record<string, GroupChat>);
+      }),
+      get(ref(db, 'chatNotes')).then((snap) => {
+        setChatNotesMap((snap.val() || {}) as Record<string, ChatNote>);
       }),
     ];
     if (threadBasePath) {
@@ -550,6 +675,35 @@ export const ChatView: React.FC<ChatViewProps> = ({
     };
   }, [threadBasePath, currentUser.id]);
 
+  // Mark active conversation as read immediately on open / incoming message,
+  // EXCEPT for pending Message Requests (do NOT send read receipt until accepted!)
+  useEffect(() => {
+    if (!threadBasePath || isViewingDmRequest || isViewingGroupRequest) return;
+
+    const latestIncoming = messages
+      .filter((m) => m.senderId !== currentUser.id && !m.isSystemAlert)
+      .reduce((max, m) => Math.max(max, m.createdAt || 0), 0);
+
+    const existingLastRead =
+      activeTarget?.kind === 'dm'
+        ? chatsMap[getChatId(currentUser.id, activeTarget.id)]?.lastReadAt?.[currentUser.id] || 0
+        : activeGroup?.lastReadAt?.[currentUser.id] || 0;
+
+    if (latestIncoming > existingLastRead || existingLastRead === 0) {
+      update(ref(db, `${threadBasePath}/lastReadAt`), {
+        [currentUser.id]: Math.max(Date.now(), latestIncoming),
+      }).catch(() => undefined);
+    }
+  }, [
+    threadBasePath,
+    activeTarget?.kind,
+    activeTarget?.id,
+    messages.length,
+    isViewingDmRequest,
+    isViewingGroupRequest,
+    currentUser.id,
+  ]);
+
   useEffect(() => {
     if (activeGroup) {
       setRenameGroupDraft(activeGroup.name);
@@ -628,6 +782,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
         ...payload,
       };
       await set(msgRef, msg);
+      update(ref(db, `${threadBasePath}/lastReadAt`), {
+        [currentUser.id]: Date.now(),
+      }).catch(() => undefined);
 
       // Sending a reply automatically accepts any pending DM request for sender
       if (activeTarget.kind === 'dm' && partner) {
@@ -913,8 +1070,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const handleAcceptDmRequest = async () => {
     if (!partnerId) return;
     const chatId = getChatId(currentUser.id, partnerId);
-    await update(ref(db, `chats/${chatId}/acceptedBy`), {
-      [currentUser.id]: true,
+    await update(ref(db, `chats/${chatId}`), {
+      [`acceptedBy/${currentUser.id}`]: true,
+      [`lastReadAt/${currentUser.id}`]: Date.now(),
     });
     setSidebarTab('chats');
   };
@@ -934,8 +1092,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
   const handleAcceptGroupInvite = async () => {
     if (!activeGroup) return;
-    await update(ref(db, `groups/${activeGroup.id}/members/${currentUser.id}`), {
-      status: 'active',
+    await update(ref(db, `groups/${activeGroup.id}`), {
+      [`members/${currentUser.id}/status`]: 'active',
+      [`lastReadAt/${currentUser.id}`]: Date.now(),
     });
     setSidebarTab('chats');
   };
@@ -944,6 +1103,233 @@ export const ChatView: React.FC<ChatViewProps> = ({
     if (!activeGroup) return;
     await remove(ref(db, `groups/${activeGroup.id}/members/${currentUser.id}`));
     setActiveTarget(null);
+  };
+
+  // Instagram-style 24h Chat Notes helpers & handlers
+  const formatNoteTimeAgo = (ts: number): string => {
+    const diffMs = Math.max(0, Date.now() - ts);
+    const mins = Math.floor(diffMs / 60000);
+    if (mins < 1) return 'الآن';
+    if (mins < 60) return `منذ ${mins} د`;
+    const hrs = Math.floor(mins / 60);
+    return `منذ ${hrs} س`;
+  };
+
+  const resolveNoteSoundFromReel = (reel: PostItem): ReelSoundTrack => {
+    const author = usersMap[reel.userId];
+    if (reel.soundTrack?.sourceAudioUrl) {
+      return {
+        ...reel.soundTrack,
+        sourceReelId: reel.soundTrack.sourceReelId || reel.id,
+      };
+    }
+    const audioUrl = getCloudinaryAudioUrl(reel.mediaUrl);
+    const shortCaption = reel.caption?.trim().slice(0, 40);
+    return {
+      sourceReelId: reel.id,
+      sourceAudioUrl: audioUrl,
+      title: shortCaption || `الصوت الأصلي - ${author?.fullName || 'فلوستا'}`,
+      authorId: author?.id || reel.userId,
+      authorName: author?.fullName || 'مبدع فلوستا',
+      authorUsername: author?.username || 'flosta',
+      authorAvatar: author?.avatar || '',
+    };
+  };
+
+  const availableNoteSoundReels = useMemo(() => {
+    const q = noteSoundSearch.trim().toLowerCase().replace(/^@+/, '');
+    return reels
+      .filter((r) => r.mediaType === 'video' && Boolean(r.mediaUrl))
+      .filter((r) => {
+        if (!q) return true;
+        const author = usersMap[r.userId];
+        return (
+          (r.caption || '').toLowerCase().includes(q) ||
+          (r.soundTrack?.title || '').toLowerCase().includes(q) ||
+          (author?.fullName || '').toLowerCase().includes(q) ||
+          (author?.username || '').toLowerCase().includes(q)
+        );
+      });
+  }, [reels, usersMap, noteSoundSearch]);
+
+  const stopNoteAudio = () => {
+    const audioEl = noteAudioRef.current;
+    if (audioEl) {
+      audioEl.pause();
+      audioEl.currentTime = 0;
+    }
+    setPreviewingNoteSoundId(null);
+  };
+
+  const toggleComposerSoundPreview = (sound: ReelSoundTrack, id: string) => {
+    const audioEl = noteAudioRef.current;
+    if (!audioEl) return;
+    if (previewingNoteSoundId === id) {
+      audioEl.pause();
+      setPreviewingNoteSoundId(null);
+      return;
+    }
+    const safeAudio = sanitizeMediaUrl(getCloudinaryAudioUrl(sound.sourceAudioUrl));
+    if (!safeAudio) return;
+    audioEl.src = safeAudio;
+    audioEl.muted = false;
+    audioEl.loop = true;
+    audioEl.currentTime = 0;
+    audioEl
+      .play()
+      .then(() => setPreviewingNoteSoundId(id))
+      .catch(() => setPreviewingNoteSoundId(null));
+  };
+
+  useEffect(() => {
+    if (!noteModalOpen && !activeFriendNote) {
+      stopNoteAudio();
+    }
+  }, [noteModalOpen, activeFriendNote]);
+
+  const liveActiveFriendNote = useMemo(() => {
+    if (!activeFriendNote) return null;
+    return chatNotesMap[activeFriendNote.userId] || activeFriendNote;
+  }, [activeFriendNote, chatNotesMap]);
+
+  useEffect(() => {
+    const audioEl = noteAudioRef.current;
+    if (!audioEl) return;
+    if (!liveActiveFriendNote?.soundTrack?.sourceAudioUrl || noteModalOpen) {
+      if (!noteModalOpen) {
+        audioEl.pause();
+      }
+      return;
+    }
+    if (friendNoteAudioMuted) {
+      audioEl.pause();
+      return;
+    }
+    const safeAudio = sanitizeMediaUrl(
+      getCloudinaryAudioUrl(liveActiveFriendNote.soundTrack.sourceAudioUrl)
+    );
+    if (!safeAudio) return;
+    if (audioEl.src !== safeAudio) {
+      audioEl.src = safeAudio;
+      audioEl.currentTime = 0;
+    }
+    audioEl.muted = false;
+    audioEl.loop = true;
+    audioEl.play().catch(() => undefined);
+  }, [
+    liveActiveFriendNote?.userId,
+    liveActiveFriendNote?.soundTrack?.sourceAudioUrl,
+    friendNoteAudioMuted,
+    noteModalOpen,
+  ]);
+
+  const handleSaveMyNote = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const cleaned = noteDraftText.trim().slice(0, 60);
+    if ((!cleaned && !noteSelectedSound) || savingNote) return;
+    setSavingNote(true);
+    try {
+      const now = Date.now();
+      const noteObj: ChatNote = {
+        userId: currentUser.id,
+        username: currentUser.username,
+        fullName: currentUser.fullName,
+        avatar: currentUser.avatar,
+        verified: Boolean(currentUser.verified),
+        text: cleaned,
+        ...(noteSelectedSound ? { soundTrack: noteSelectedSound } : {}),
+        createdAt: now,
+        expiresAt: now + 24 * 60 * 60 * 1000,
+      };
+      await set(ref(db, `chatNotes/${currentUser.id}`), noteObj);
+      stopNoteAudio();
+      setNoteSoundPickerOpen(false);
+      setNoteModalOpen(false);
+    } finally {
+      setSavingNote(false);
+    }
+  };
+
+  const handleDeleteMyNote = async () => {
+    setSavingNote(true);
+    try {
+      await remove(ref(db, `chatNotes/${currentUser.id}`));
+      stopNoteAudio();
+      setNoteDraftText('');
+      setNoteSelectedSound(null);
+      setNoteSoundPickerOpen(false);
+      setNoteModalOpen(false);
+    } finally {
+      setSavingNote(false);
+    }
+  };
+
+  const handleToggleNoteLike = async (note: ChatNote) => {
+    if (note.userId === currentUser.id) return;
+    const isLiked = Boolean(note.likes?.[currentUser.id]);
+    const likeRef = ref(db, `chatNotes/${note.userId}/likes/${currentUser.id}`);
+    if (isLiked) {
+      await remove(likeRef);
+    } else {
+      await set(likeRef, true);
+      const targetUser = usersMap[note.userId];
+      if (targetUser && !targetUser.isOfficial) {
+        sendPushNotification({
+          recipientId: targetUser.id,
+          sender: currentUser,
+          type: 'like',
+          title: `أعجب ${currentUser.fullName} بملاحظتك`,
+          body: note.text || note.soundTrack?.title || 'ملاحظة الدردشة',
+          targetId: `note:${note.userId}`,
+        }).catch(() => undefined);
+      }
+    }
+  };
+
+  const sendNoteReplyText = async (replyClean: string) => {
+    const targetNote = liveActiveFriendNote;
+    if (!targetNote || !replyClean.trim() || sendingNoteReply) return;
+    const targetUser = usersMap[targetNote.userId];
+    setSendingNoteReply(true);
+    try {
+      const chatId = getChatId(currentUser.id, targetNote.userId);
+      const msgRef = push(ref(db, `chats/${chatId}/messages`));
+      const now = Date.now();
+      const noteSnippet = targetNote.text || (targetNote.soundTrack ? `🎵 ${targetNote.soundTrack.title}` : 'ملاحظتك');
+      await set(msgRef, {
+        id: msgRef.key || String(now),
+        senderId: currentUser.id,
+        text: `رداً على ملاحظتك («${noteSnippet}»): ${replyClean.trim()}`,
+        createdAt: now,
+      });
+      await update(ref(db, `chats/${chatId}`), {
+        [`acceptedBy/${currentUser.id}`]: true,
+        [`lastReadAt/${currentUser.id}`]: now,
+      });
+      if (targetUser && !targetUser.isOfficial) {
+        sendPushNotification({
+          recipientId: targetUser.id,
+          sender: currentUser,
+          type: 'message',
+          title: `رد من ${currentUser.fullName} على ملاحظتك`,
+          body: replyClean.trim(),
+          targetId: currentUser.id,
+        }).catch(() => undefined);
+      }
+      const partnerUid = targetNote.userId;
+      stopNoteAudio();
+      setActiveFriendNote(null);
+      setNoteReplyDraft('');
+      setActiveTarget({ kind: 'dm', id: partnerUid });
+    } finally {
+      setSendingNoteReply(false);
+    }
+  };
+
+  const handleSendNoteQuickReply = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!noteReplyDraft.trim()) return;
+    await sendNoteReplyText(noteReplyDraft);
   };
 
   // Private Group Creation & Management
@@ -986,10 +1372,13 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
       for (const uid of pickedIds) {
         const u = usersMap[uid];
-        const followsCreator = Boolean(u?.followingIds?.[currentUser.id]);
+        const isMutualFriend = Boolean(
+          currentUser.followingIds?.[uid] && u?.followingIds?.[currentUser.id]
+        );
         members[uid] = {
-          status: followsCreator ? 'active' : 'requested',
+          status: isMutualFriend ? 'active' : 'requested',
           role: 'member',
+          addedBy: currentUser.id,
           joinedAt: Date.now(),
         };
       }
@@ -1023,8 +1412,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
           type: 'message',
           title: `دعوة لمجموعة خاصة: ${cleanedName}`,
           body: members[uid].status === 'requested'
-            ? `أضافك @${currentUser.username} — تحقق من قائمة الطلبات`
+            ? `أضافك @${currentUser.username} — تحقق من طلبات المراسلة`
             : `أضافك @${currentUser.username} إلى المجموعة`,
+          targetId: currentUser.id,
         }).catch(() => undefined);
       }
 
@@ -1066,12 +1456,25 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
   const handleAddGroupMember = async (targetUser: FlostaUser) => {
     if (!activeGroup || activeGroup.creatorId !== currentUser.id) return;
-    const followsCreator = Boolean(targetUser.followingIds?.[currentUser.id]);
+    const isMutualFriend = Boolean(
+      currentUser.followingIds?.[targetUser.id] && targetUser.followingIds?.[currentUser.id]
+    );
     await set(ref(db, `groups/${activeGroup.id}/members/${targetUser.id}`), {
-      status: followsCreator ? 'active' : 'requested',
+      status: isMutualFriend ? 'active' : 'requested',
       role: 'member',
+      addedBy: currentUser.id,
       joinedAt: Date.now(),
     });
+    sendPushNotification({
+      recipientId: targetUser.id,
+      sender: currentUser,
+      type: 'message',
+      title: `دعوة لمجموعة: ${activeGroup.name}`,
+      body: isMutualFriend
+        ? `أضافك @${currentUser.username} إلى مجموعة "${activeGroup.name}"`
+        : `أضافك @${currentUser.username} إلى مجموعة — تحقق من طلبات المراسلة`,
+      targetId: currentUser.id,
+    }).catch(() => undefined);
   };
 
   const handleRemoveGroupMember = async (targetUserId: string) => {
@@ -1251,69 +1654,172 @@ export const ChatView: React.FC<ChatViewProps> = ({
         </div>
 
         <div className="p-2.5 border-b border-zinc-900 space-y-2">
-          <div className="grid grid-cols-3 gap-1 p-1 bg-zinc-900 rounded-xl border border-zinc-800">
-            <button
-              type="button"
-              onClick={() => setSidebarTab('chats')}
-              className={`py-1.5 text-xs font-semibold rounded-lg transition-colors ${
-                sidebarTab === 'chats' ? 'bg-zinc-800 text-white' : 'text-zinc-400 hover:text-zinc-200'
-              }`}
-            >
-              الدردشات
-            </button>
+          {sidebarTab === 'requests' && (
+            <div className="flex items-center justify-between px-1 py-1">
+              <button
+                type="button"
+                onClick={() => setSidebarTab('chats')}
+                className="flex items-center gap-1.5 text-xs font-semibold text-[#0095F6] hover:text-sky-400 min-h-[36px] px-1"
+              >
+                <BackArrowIcon className="w-4 h-4" />
+                <span>الرسائل</span>
+              </button>
+              <span className="text-xs font-display font-bold text-white">
+                طلبات المراسلة{totalRequestsCount > 0 ? ` (${totalRequestsCount})` : ''}
+              </span>
+              <span className="w-14" aria-hidden="true" />
+            </div>
+          )}
+
+          <input
+            type="text"
+            value={contactSearch}
+            onChange={(e) => setContactSearch(e.target.value)}
+            placeholder={sidebarTab === 'requests' ? 'ابحث في الطلبات...' : 'ابحث عن مستخدم أو مجموعة...'}
+            className="w-full h-9 px-3 rounded-xl bg-zinc-900 border border-zinc-800 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-zinc-700"
+          />
+        </div>
+
+        {/* Instagram-style 24h Chat Notes Strip */}
+        {sidebarTab === 'chats' && (
+          <div className="px-3 pt-4 pb-3 border-b border-zinc-900/70 flex items-end gap-3.5 overflow-x-auto no-scrollbar shrink-0">
+            {/* My Note (+ ملاحظتك) */}
+            {(() => {
+              const myLikesCount = Object.keys(myActiveNote?.likes || {}).length;
+              return (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNoteDraftText(myActiveNote?.text || '');
+                    setNoteSelectedSound(myActiveNote?.soundTrack || null);
+                    setNoteSoundPickerOpen(false);
+                    setNoteSoundSearch('');
+                    setNoteModalOpen(true);
+                  }}
+                  className="flex flex-col items-center gap-1.5 shrink-0 w-[78px] relative pt-7 group"
+                >
+                  {/* Floating Thought Bubble + Stepped Tail Dots */}
+                  <div className="absolute top-0 inset-x-0 flex flex-col items-center z-10 pointer-events-none">
+                    <div className="max-w-[82px] px-2.5 py-1.5 rounded-[18px] bg-[#262626] border border-white/10 shadow-[0_6px_18px_rgba(0,0,0,0.65)] text-[10.5px] leading-[1.3] text-center">
+                      {myActiveNote?.soundTrack && (
+                        <div className="flex items-center justify-center gap-1 text-sky-400 font-semibold mb-0.5">
+                          <svg viewBox="0 0 24 24" fill="currentColor" className="w-2.5 h-2.5 shrink-0">
+                            <path d="M12 3v10.55A4 4 0 1014 17V7h4V3h-6z" />
+                          </svg>
+                          <span className="truncate max-w-[54px]">{myActiveNote.soundTrack.title}</span>
+                        </div>
+                      )}
+                      {myActiveNote ? (
+                        myActiveNote.text ? (
+                          <p className="text-white font-medium line-clamp-2 emoji-native">
+                            {myActiveNote.text}
+                          </p>
+                        ) : null
+                      ) : (
+                        <p className="text-zinc-400 font-medium">ملاحظة...</p>
+                      )}
+                    </div>
+                    <div className="flex flex-col items-end w-10 -mt-1">
+                      <span className="w-2.5 h-2.5 rounded-full bg-[#262626] border border-white/10" />
+                      <span className="w-1.5 h-1.5 rounded-full bg-[#262626] border border-white/10 mt-0.5 ml-1" />
+                    </div>
+                  </div>
+
+                  <div className="relative mt-1.5 transition-transform group-active:scale-95">
+                    <Avatar src={currentUser.avatar} name={currentUser.fullName} size="lg" />
+                    {!myActiveNote ? (
+                      <span className="absolute -bottom-0.5 -left-0.5 w-5 h-5 rounded-full bg-[#0095F6] border-2 border-black text-white text-xs font-bold flex items-center justify-center shadow">
+                        +
+                      </span>
+                    ) : myLikesCount > 0 ? (
+                      <span className="absolute -bottom-1 -left-1 px-1.5 h-5 rounded-full bg-rose-600 border-2 border-black text-white text-[10px] font-bold flex items-center gap-0.5 shadow">
+                        <HeartIcon filled className="w-2.5 h-2.5" />
+                        <span>{myLikesCount}</span>
+                      </span>
+                    ) : null}
+                  </div>
+                  <span className="text-[11px] text-zinc-400 truncate w-full text-center font-medium">
+                    ملاحظتك
+                  </span>
+                </button>
+              );
+            })()}
+
+            {/* Followed Friends' Active Notes */}
+            {followedActiveNotes.map((note) => {
+              const author = usersMap[note.userId];
+              const noteAvatar = author?.avatar || note.avatar;
+              const noteName = author?.fullName || note.fullName;
+              const likedByMe = Boolean(note.likes?.[currentUser.id]);
+              return (
+                <button
+                  key={note.userId}
+                  type="button"
+                  onClick={() => {
+                    setNoteReplyDraft('');
+                    setFriendNoteAudioMuted(false);
+                    setActiveFriendNote(note);
+                  }}
+                  className="flex flex-col items-center gap-1.5 shrink-0 w-[78px] relative pt-7 group"
+                >
+                  <div className="absolute top-0 inset-x-0 flex flex-col items-center z-10 pointer-events-none">
+                    <div className="max-w-[82px] px-2.5 py-1.5 rounded-[18px] bg-[#262626] border border-white/10 shadow-[0_6px_18px_rgba(0,0,0,0.65)] text-[10.5px] leading-[1.3] text-center">
+                      {note.soundTrack && (
+                        <div className="flex items-center justify-center gap-1 text-sky-400 font-semibold mb-0.5">
+                          <svg viewBox="0 0 24 24" fill="currentColor" className="w-2.5 h-2.5 shrink-0">
+                            <path d="M12 3v10.55A4 4 0 1014 17V7h4V3h-6z" />
+                          </svg>
+                          <span className="truncate max-w-[54px]">{note.soundTrack.title}</span>
+                        </div>
+                      )}
+                      {note.text && (
+                        <p className="text-white font-medium line-clamp-2 emoji-native">
+                          {note.text}
+                        </p>
+                      )}
+                    </div>
+                    <div className="flex flex-col items-end w-10 -mt-1">
+                      <span className="w-2.5 h-2.5 rounded-full bg-[#262626] border border-white/10" />
+                      <span className="w-1.5 h-1.5 rounded-full bg-[#262626] border border-white/10 mt-0.5 ml-1" />
+                    </div>
+                  </div>
+
+                  <div className="relative mt-1.5 transition-transform group-active:scale-95">
+                    <Avatar src={noteAvatar} name={noteName} size="lg" />
+                    {likedByMe && (
+                      <span className="absolute -bottom-0.5 -left-0.5 w-5 h-5 rounded-full bg-zinc-900 border-2 border-black text-rose-500 flex items-center justify-center shadow">
+                        <HeartIcon filled className="w-3 h-3" />
+                      </span>
+                    )}
+                  </div>
+                  <span className="text-[11px] text-zinc-200 truncate w-full text-center">
+                    {noteName}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Instagram-style Messages Title + Compact Blue Requests Link */}
+        {sidebarTab === 'chats' && (
+          <div className="px-4 pt-2.5 pb-1 flex items-center justify-between shrink-0">
+            <div className="flex items-center gap-2">
+              <h3 className="text-sm font-display font-bold text-white">الرسائل</h3>
+              {primaryUnreadTotal > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full bg-[#0095F6] text-[10px] font-bold text-white font-mono-num">
+                  {primaryUnreadTotal > 99 ? '99+' : primaryUnreadTotal}
+                </span>
+              )}
+            </div>
             <button
               type="button"
               onClick={() => setSidebarTab('requests')}
-              className={`py-1.5 text-xs font-semibold rounded-lg transition-colors flex items-center justify-center gap-1 ${
-                sidebarTab === 'requests' ? 'bg-zinc-800 text-white' : 'text-zinc-400 hover:text-zinc-200'
-              }`}
+              className="text-xs font-semibold text-[#0095F6] hover:text-sky-400 active:opacity-75 transition-colors py-1 px-1"
             >
-              <span>الطلبات</span>
-              {totalRequestsCount > 0 && (
-                <span className="px-1.5 py-0.5 rounded-full bg-[#0095F6] text-[10px] font-bold text-white font-mono-num">
-                  {totalRequestsCount}
-                </span>
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={() => setSidebarTab('calls')}
-              className={`py-1.5 text-xs font-semibold rounded-lg transition-colors ${
-                sidebarTab === 'calls' ? 'bg-zinc-800 text-white' : 'text-zinc-400 hover:text-zinc-200'
-              }`}
-            >
-              المكالمات ({callLogs.length})
+              {totalRequestsCount > 0 ? `الطلبات (${totalRequestsCount})` : 'الطلبات'}
             </button>
           </div>
-
-          {sidebarTab !== 'calls' && (
-            <input
-              type="text"
-              value={contactSearch}
-              onChange={(e) => setContactSearch(e.target.value)}
-              placeholder={sidebarTab === 'requests' ? 'ابحث في الطلبات...' : 'ابحث عن مستخدم أو مجموعة...'}
-              className="w-full h-9 px-3 rounded-xl bg-zinc-900 border border-zinc-800 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-zinc-700"
-            />
-          )}
-        </div>
-
-        {/* Requests Banner at top of Chats Tab like Instagram */}
-        {sidebarTab === 'chats' && totalRequestsCount > 0 && (
-          <button
-            type="button"
-            onClick={() => setSidebarTab('requests')}
-            className="mx-3 mt-2.5 p-2.5 rounded-xl bg-sky-500/10 hover:bg-sky-500/15 border border-sky-500/30 flex items-center justify-between transition-colors"
-          >
-            <div className="text-right">
-              <p className="text-xs font-bold text-sky-300">طلبات المراسلة والدعوات</p>
-              <p className="text-[11px] text-zinc-400">
-                رسائل من أشخاص لا تتابعهم أو دعوات مجموعات
-              </p>
-            </div>
-            <span className="px-2.5 py-1 rounded-full bg-[#0095F6] text-xs font-bold text-white font-mono-num">
-              {totalRequestsCount} طلب
-            </span>
-          </button>
         )}
 
         <div ref={sidebarScrollRef} className="flex-1 overflow-y-auto divide-y divide-zinc-900/60 mt-1">
@@ -1330,22 +1836,32 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     const activeCount = Object.values(grp.members || {}).filter(
                       (m) => m.status === 'active'
                     ).length;
+                    const grpUnread = countThreadUnread(grp.messages, grp.lastReadAt);
                     return (
                       <button
                         key={grp.id}
                         type="button"
                         onClick={() => setActiveTarget({ kind: 'group', id: grp.id })}
-                        className={`w-full flex items-center gap-3 px-4 py-3 text-right transition-colors ${
+                        className={`w-full flex items-center justify-between gap-2.5 px-4 py-3 text-right transition-colors ${
                           active ? 'bg-zinc-900' : 'hover:bg-zinc-900/50'
                         }`}
                       >
-                        <Avatar src={grp.avatar} name={grp.name} size="md" />
-                        <div className="flex-1 min-w-0">
-                          <p className="text-sm font-bold text-white truncate">{grp.name}</p>
-                          <p className="text-xs text-sky-400 truncate mt-0.5">
-                            مجموعة خاصة · {activeCount} أعضاء
-                          </p>
+                        <div className="flex items-center gap-3 min-w-0 flex-1">
+                          <Avatar src={grp.avatar} name={grp.name} size="md" />
+                          <div className="flex-1 min-w-0">
+                            <p className="text-sm font-bold text-white truncate">{grp.name}</p>
+                            <p className="text-xs text-sky-400 truncate mt-0.5">
+                              {grpUnread > 0
+                                ? `${grpUnread === 1 ? 'رسالة جديدة' : `${grpUnread} رسائل جديدة`}`
+                                : `مجموعة خاصة · ${activeCount} أعضاء`}
+                            </p>
+                          </div>
                         </div>
+                        {grpUnread > 0 && (
+                          <span className="min-w-[22px] h-[22px] px-1.5 rounded-full bg-[#0095F6] text-[11px] font-bold text-white font-mono-num flex items-center justify-center shrink-0">
+                            {grpUnread > 99 ? '99+' : grpUnread}
+                          </span>
+                        )}
                       </button>
                     );
                   })}
@@ -1355,32 +1871,55 @@ export const ChatView: React.FC<ChatViewProps> = ({
               {/* Primary 1:1 Contacts */}
               {primaryContacts.map((user) => {
                 const active = activeTarget?.kind === 'dm' && activeTarget.id === user.id;
+                const chatId = getChatId(currentUser.id, user.id);
+                const thread = chatsMap[chatId];
+                const unreadCount = countThreadUnread(thread?.messages, thread?.lastReadAt);
+                const dmMeta = getDmRequestStatus(user);
                 return (
                   <button
                     key={user.id}
                     type="button"
                     onClick={() => setActiveTarget({ kind: 'dm', id: user.id })}
-                    className={`w-full flex items-center gap-3 px-4 py-3 text-right transition-colors ${
+                    className={`w-full flex items-center justify-between gap-2.5 px-4 py-3 text-right transition-colors ${
                       active ? 'bg-zinc-900' : 'hover:bg-zinc-900/50'
                     }`}
                   >
-                    <Avatar src={user.avatar} name={user.fullName} size="md" />
-                    <div className="flex-1 min-w-0">
-                      <UserNameBadge
-                        name={user.fullName}
-                        verified={user.verified}
-                        className="text-sm font-bold text-white"
-                      />
-                      <p className="text-xs text-zinc-400 truncate mt-0.5">
-                        {user.officialRole === 'ai'
-                          ? 'دردشة وتصميم صور بالذكاء الاصطناعي'
-                          : user.officialRole === 'agent'
-                          ? 'الدعم الفني السريع'
-                          : user.officialRole === 'treasury'
-                          ? 'الحساب الرسمي والبلاغات'
-                          : `@${user.username}`}
-                      </p>
+                    <div className="flex items-center gap-3 min-w-0 flex-1">
+                      <Avatar src={user.avatar} name={user.fullName} size="md" />
+                      <div className="flex-1 min-w-0">
+                        <UserNameBadge
+                          name={user.fullName}
+                          verified={user.verified}
+                          className="text-sm font-bold text-white"
+                        />
+                        <p
+                          className={`text-xs truncate mt-0.5 emoji-native ${
+                            unreadCount > 0 ? 'font-bold text-white' : 'text-zinc-400'
+                          }`}
+                        >
+                          {unreadCount > 0
+                            ? dmMeta.lastPreview ||
+                              (unreadCount === 1
+                                ? 'رسالة جديدة'
+                                : unreadCount === 2
+                                ? 'رسالتان جديدتان'
+                                : `${unreadCount} رسائل جديدة`)
+                            : dmMeta.lastPreview ||
+                              (user.officialRole === 'ai'
+                                ? 'دردشة وتصميم صور بالذكاء الاصطناعي'
+                                : user.officialRole === 'agent'
+                                ? 'الدعم الفني السريع'
+                                : user.officialRole === 'treasury'
+                                ? 'الحساب الرسمي والبلاغات'
+                                : `@${user.username}`)}
+                        </p>
+                      </div>
                     </div>
+                    {unreadCount > 0 && (
+                      <span className="min-w-[22px] h-[22px] px-1.5 rounded-full bg-[#0095F6] text-[11px] font-bold text-white font-mono-num flex items-center justify-center shrink-0">
+                        {unreadCount > 99 ? '99+' : unreadCount}
+                      </span>
+                    )}
                   </button>
                 );
               })}
@@ -1389,17 +1928,30 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
           {sidebarTab === 'requests' && (
             <>
+              <div className="px-4 py-2.5 bg-zinc-950/90 border-b border-zinc-900 flex items-center justify-between gap-2">
+                <p className="text-[11px] text-zinc-400 leading-relaxed">
+                  طلبات المراسلة وإضافات المجموعات من أشخاص لست صديقهم
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setSidebarTab('chats')}
+                  className="text-[11px] font-bold text-[#0095F6] shrink-0"
+                >
+                  رجوع للدردشات
+                </button>
+              </div>
               {totalRequestsCount === 0 ? (
                 <div className="py-16 text-center px-6">
                   <p className="text-sm font-semibold text-zinc-300">لا توجد طلبات مراسلة حالياً</p>
                   <p className="text-xs text-zinc-500 mt-1.5 leading-relaxed">
-                    عندما يراسلك شخص لا تتابعه أو تتم دعوتك لمجموعة من غير متابعيك ستظهر هنا للقبول أو الحذف أو الحظر.
+                    عندما يراسلك شخص لست صديقه أو يضيفك شخص لمجموعة وأنتما لستما صديقين ستظهر هنا للقبول أو الحذف أو الحظر.
                   </p>
                 </div>
               ) : (
                 <>
                   {myRequestedGroups.map((grp) => {
-                    const creator = usersMap[grp.creatorId];
+                    const inviterId = grp.members?.[currentUser.id]?.addedBy || grp.creatorId;
+                    const inviter = usersMap[inviterId];
                     const active = activeTarget?.kind === 'group' && activeTarget.id === grp.id;
                     return (
                       <button
@@ -1414,7 +1966,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                         <div className="flex-1 min-w-0">
                           <p className="text-sm font-bold text-white truncate">{grp.name}</p>
                           <p className="text-xs text-amber-300 truncate mt-0.5">
-                            دعوة مجموعة من @{creator?.username || 'user'}
+                            أضافك @{inviter?.username || 'user'} لمجموعة (لستما صديقين)
                           </p>
                         </div>
                       </button>
@@ -1423,6 +1975,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
                   {dmRequests.map((user) => {
                     const active = activeTarget?.kind === 'dm' && activeTarget.id === user.id;
+                    const reqMeta = getDmRequestStatus(user);
                     return (
                       <button
                         key={user.id}
@@ -1440,7 +1993,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                             className="text-sm font-bold text-white"
                           />
                           <p className="text-xs text-sky-400 truncate mt-0.5">
-                            طلب مراسلة جديد · <span dir="ltr">@{user.username}</span>
+                            {reqMeta.lastPreview || `طلب مراسلة جديد · @${user.username}`}
                           </p>
                         </div>
                       </button>
@@ -1449,93 +2002,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 </>
               )}
             </>
-          )}
-
-          {sidebarTab === 'calls' && (
-            <div className="divide-y divide-zinc-900/60">
-              {callLogs.length > 0 && (
-                <div className="py-1">
-                  <p className="px-4 py-2 text-[11px] font-semibold text-zinc-500">سجل المكالمات الأخيرة</p>
-                  {callLogs.map((log) => {
-                    const isOutgoing = log.callerId === currentUser.id;
-                    const otherId = isOutgoing ? log.calleeId : log.callerId;
-                    const other = usersMap[otherId];
-                    const mins = Math.floor((log.durationSec || 0) / 60);
-                    const secs = (log.durationSec || 0) % 60;
-                    return (
-                      <div key={log.id} className="flex items-center justify-between gap-2 px-4 py-2.5">
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          <Avatar src={other?.avatar} name={other?.fullName || 'مستخدم'} size="sm" />
-                          <div className="min-w-0">
-                            <UserNameBadge
-                              name={other?.fullName || 'مستخدم فلوستا'}
-                              verified={other?.verified}
-                              className="text-xs font-bold text-white"
-                            />
-                            <p className={`text-[11px] ${log.status === 'missed' && !isOutgoing ? 'text-rose-400' : 'text-zinc-400'}`}>
-                              {isOutgoing ? 'صادرة' : log.status === 'missed' ? 'فائتة' : 'واردة'}
-                              <span aria-hidden="true"> · </span>
-                              <span>{log.mode === 'video' ? 'فيديو' : 'صوتية'}</span>
-                              {log.durationSec > 0 && (
-                                <>
-                                  <span aria-hidden="true"> · </span>
-                                  <span className="font-mono-num">
-                                    {String(mins).padStart(2, '0')}:{String(secs).padStart(2, '0')}
-                                  </span>
-                                </>
-                              )}
-                            </p>
-                          </div>
-                        </div>
-                        {other && (
-                          <button
-                            type="button"
-                            onClick={() => onStartCall(other.id, log.mode)}
-                            aria-label="إعادة الاتصال"
-                            className="min-h-[36px] min-w-[36px] rounded-full bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 flex items-center justify-center text-white shrink-0"
-                          >
-                            {log.mode === 'video' ? <VideoCallIcon className="w-4 h-4" /> : <PhoneIcon className="w-4 h-4" />}
-                          </button>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-
-              <div>
-                <p className="px-4 py-2 text-[11px] font-semibold text-zinc-500">بدء مكالمة صوتية أو فيديو</p>
-                {primaryContacts.map((user) => (
-                  <div key={user.id} className="flex items-center justify-between gap-2 px-4 py-2.5">
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <Avatar src={user.avatar} name={user.fullName} size="sm" />
-                      <div className="min-w-0">
-                        <UserNameBadge name={user.fullName} verified={user.verified} className="text-xs font-bold text-white" />
-                        <p className="text-[11px] text-zinc-400 truncate" dir="ltr">@{user.username}</p>
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => onStartCall(user.id, 'audio')}
-                        aria-label="مكالمة صوتية"
-                        className="min-h-[36px] min-w-[36px] rounded-full bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 flex items-center justify-center text-white"
-                      >
-                        <PhoneIcon className="w-4 h-4" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onStartCall(user.id, 'video')}
-                        aria-label="مكالمة فيديو"
-                        className="min-h-[36px] min-w-[36px] rounded-full bg-[#0095F6] hover:bg-[#1877F2] flex items-center justify-center text-white"
-                      >
-                        <VideoCallIcon className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
           )}
         </div>
       </aside>
@@ -3234,6 +3700,391 @@ export const ChatView: React.FC<ChatViewProps> = ({
               </div>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Hidden Audio Player for Instagram Notes Music Preview & Playback */}
+      <audio ref={noteAudioRef} preload="none" className="hidden" />
+
+      {/* Instagram-style Note Composer Modal (+ ملاحظتك) */}
+      {noteModalOpen && (
+        <div
+          onClick={() => {
+            stopNoteAudio();
+            setNoteSoundPickerOpen(false);
+            setNoteModalOpen(false);
+          }}
+          className="fixed inset-0 z-[70] bg-black/85 backdrop-blur-md flex items-end sm:items-center justify-center sm:p-4"
+        >
+          <form
+            onSubmit={handleSaveMyNote}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-md bg-zinc-950 border-t sm:border border-zinc-800 rounded-t-3xl sm:rounded-3xl p-5 space-y-4 shadow-2xl max-h-[92dvh] overflow-y-auto"
+          >
+            {/* Instagram Notes Header */}
+            <div className="flex items-center justify-between gap-3">
+              <button
+                type="button"
+                onClick={() => {
+                  stopNoteAudio();
+                  setNoteSoundPickerOpen(false);
+                  setNoteModalOpen(false);
+                }}
+                aria-label="إغلاق"
+                className="min-w-[44px] min-h-[44px] flex items-center justify-center text-zinc-400 hover:text-white rounded-full"
+              >
+                <CloseIcon className="w-5 h-5" />
+              </button>
+              <h3 className="text-sm font-display font-bold text-white">ملاحظة جديدة</h3>
+              <button
+                type="submit"
+                disabled={savingNote || (!noteDraftText.trim() && !noteSelectedSound)}
+                className="min-h-[44px] px-3 text-sm font-bold text-[#0095F6] hover:text-sky-400 disabled:opacity-40 transition-colors"
+              >
+                {savingNote ? 'نشر...' : 'مشاركة'}
+              </button>
+            </div>
+
+            {/* Live Instagram Thought-Bubble + Avatar Preview */}
+            <div className="flex flex-col items-center pt-2 pb-1">
+              <div className="flex flex-col items-center">
+                <div className="max-w-[240px] min-w-[140px] px-4 py-2.5 rounded-3xl bg-[#262626] border border-white/10 shadow-[0_8px_24px_rgba(0,0,0,0.65)] text-center space-y-1">
+                  {noteSelectedSound && (
+                    <div className="flex items-center justify-center gap-1.5 text-sky-400 text-[11px] font-semibold">
+                      <svg viewBox="0 0 24 24" fill="currentColor" className="w-3.5 h-3.5 shrink-0">
+                        <path d="M12 3v10.55A4 4 0 1014 17V7h4V3h-6z" />
+                      </svg>
+                      <span className="truncate max-w-[165px]">{noteSelectedSound.title}</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          stopNoteAudio();
+                          setNoteSelectedSound(null);
+                        }}
+                        aria-label="إزالة الموسيقى"
+                        className="text-zinc-400 hover:text-white px-1"
+                      >
+                        ×
+                      </button>
+                    </div>
+                  )}
+                  <p
+                    className={`text-xs leading-relaxed emoji-native ${
+                      noteDraftText.trim() ? 'text-white font-medium' : 'text-zinc-400'
+                    }`}
+                  >
+                    {noteDraftText.trim() || (noteSelectedSound ? '' : 'شارك ما يدور في بالك...')}
+                  </p>
+                </div>
+                <div className="flex flex-col items-end w-20 -mt-1 mb-1">
+                  <span className="w-3 h-3 rounded-full bg-[#262626] border border-white/10" />
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#262626] border border-white/10 mt-0.5 ml-2" />
+                </div>
+              </div>
+              <Avatar src={currentUser.avatar} name={currentUser.fullName} size="xl" />
+            </div>
+
+            {/* Composer Text Input + Quick Moods */}
+            <div className="space-y-2.5">
+              <div className="relative">
+                <input
+                  type="text"
+                  maxLength={60}
+                  value={noteDraftText}
+                  onChange={(e) => setNoteDraftText(e.target.value.slice(0, 60))}
+                  placeholder="اكتب ملاحظة قصيرة يراها متابعوك..."
+                  className="w-full h-11 px-4 pl-14 rounded-2xl bg-zinc-900 border border-zinc-800 text-xs text-white placeholder:text-zinc-500 emoji-native focus:outline-none focus:border-[#0095F6]"
+                />
+                <span className="absolute left-3 top-1/2 -translate-y-1/2 text-[11px] text-zinc-500 font-mono-num">
+                  {noteDraftText.length}/60
+                </span>
+              </div>
+
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1 overflow-x-auto no-scrollbar">
+                  {['😊', '🔥', '❤️', '😂', '🎧', '☕', '🌙', '✨'].map((emo) => (
+                    <button
+                      key={emo}
+                      type="button"
+                      onClick={() =>
+                        setNoteDraftText((prev) => `${prev}${emo}`.slice(0, 60))
+                      }
+                      className="w-8 h-8 rounded-full bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 flex items-center justify-center text-sm emoji-native shrink-0 transition-transform active:scale-90"
+                    >
+                      {emo}
+                    </button>
+                  ))}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setNoteSoundPickerOpen((v) => !v)}
+                  className={`h-8 px-3 rounded-full border text-[11px] font-semibold flex items-center gap-1.5 shrink-0 transition-colors ${
+                    noteSoundPickerOpen || noteSelectedSound
+                      ? 'bg-sky-500/15 border-sky-500/40 text-sky-300'
+                      : 'bg-zinc-900 border-zinc-800 text-zinc-300 hover:text-white'
+                  }`}
+                >
+                  <svg viewBox="0 0 24 24" fill="currentColor" className="w-3.5 h-3.5">
+                    <path d="M12 3v10.55A4 4 0 1014 17V7h4V3h-6z" />
+                  </svg>
+                  <span>{noteSelectedSound ? 'تغيير الصوت' : 'موسيقى'}</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Reels Music Picker Drawer inside Composer */}
+            {noteSoundPickerOpen && (
+              <div className="rounded-2xl bg-zinc-900/90 border border-zinc-800 p-3 space-y-2.5">
+                <input
+                  type="text"
+                  value={noteSoundSearch}
+                  onChange={(e) => setNoteSoundSearch(e.target.value)}
+                  placeholder="ابحث عن موسيقى أو صوت من الريلز..."
+                  className="w-full h-9 px-3 rounded-xl bg-zinc-950 border border-zinc-800 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-sky-500"
+                />
+                <div className="max-h-44 overflow-y-auto space-y-1.5">
+                  {availableNoteSoundReels.length === 0 ? (
+                    <p className="text-[11px] text-zinc-500 text-center py-4">
+                      لا توجد مقاطع صوتية مطابقة في الريلز حالياً
+                    </p>
+                  ) : (
+                    availableNoteSoundReels.slice(0, 20).map((reel) => {
+                      const snd = resolveNoteSoundFromReel(reel);
+                      const isPicked = noteSelectedSound?.sourceReelId === snd.sourceReelId;
+                      const isPreviewing = previewingNoteSoundId === reel.id;
+                      return (
+                        <div
+                          key={reel.id}
+                          className={`flex items-center justify-between gap-2 p-2 rounded-xl border transition-colors ${
+                            isPicked
+                              ? 'bg-sky-500/15 border-sky-500/40'
+                              : 'bg-zinc-950/70 border-zinc-800/80 hover:bg-zinc-950'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => toggleComposerSoundPreview(snd, reel.id)}
+                            aria-label={isPreviewing ? 'إيقاف المعاينة' : 'استماع'}
+                            className="w-8 h-8 rounded-full bg-zinc-800 hover:bg-zinc-700 text-white flex items-center justify-center shrink-0 text-xs"
+                          >
+                            {isPreviewing ? '❚❚' : '▶'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setNoteSelectedSound(snd);
+                              setNoteSoundPickerOpen(false);
+                              stopNoteAudio();
+                            }}
+                            className="flex-1 min-w-0 text-right"
+                          >
+                            <p className="text-xs font-semibold text-white truncate">{snd.title}</p>
+                            <p className="text-[10px] text-zinc-400 truncate">
+                              {snd.authorName} · @{snd.authorUsername}
+                            </p>
+                          </button>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Existing Likes on My Note */}
+            {myActiveNote && Object.keys(myActiveNote.likes || {}).length > 0 && (
+              <div className="pt-2 border-t border-zinc-900 space-y-2">
+                <p className="text-[11px] font-semibold text-zinc-400 flex items-center gap-1.5">
+                  <HeartIcon filled className="w-3.5 h-3.5 text-rose-500" />
+                  <span>أعجب بملاحظتك ({Object.keys(myActiveNote.likes || {}).length})</span>
+                </p>
+                <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1">
+                  {Object.keys(myActiveNote.likes || {}).map((likerUid) => {
+                    const u = usersMap[likerUid];
+                    if (!u) return null;
+                    return (
+                      <button
+                        key={likerUid}
+                        type="button"
+                        onClick={() => {
+                          stopNoteAudio();
+                          setNoteModalOpen(false);
+                          onOpenProfile(u.id);
+                        }}
+                        className="flex items-center gap-1.5 px-2 py-1 rounded-full bg-zinc-900 border border-zinc-800 shrink-0"
+                      >
+                        <Avatar src={u.avatar} name={u.fullName} size="xs" />
+                        <span className="text-[11px] text-zinc-200">{u.fullName}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <div className="flex items-center justify-between gap-2 pt-1 text-[11px] text-zinc-500">
+              <span>تتم مشاركتها مع من تتابعهم · تختفي بعد 24 ساعة</span>
+              {myActiveNote && (
+                <button
+                  type="button"
+                  disabled={savingNote}
+                  onClick={handleDeleteMyNote}
+                  className="text-rose-400 hover:text-rose-300 font-bold shrink-0"
+                >
+                  حذف الملاحظة
+                </button>
+              )}
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Instagram-style Friend Note Viewer & Quick Reply Sheet */}
+      {liveActiveFriendNote && (
+        <div
+          onClick={() => {
+            stopNoteAudio();
+            setActiveFriendNote(null);
+          }}
+          className="fixed inset-0 z-[70] bg-black/85 backdrop-blur-md flex items-end sm:items-center justify-center sm:p-4"
+        >
+          <form
+            onSubmit={handleSendNoteQuickReply}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-md bg-zinc-950 border-t sm:border border-zinc-800 rounded-t-3xl sm:rounded-3xl p-5 space-y-4 shadow-2xl"
+          >
+            <div className="w-10 h-1 bg-zinc-800 rounded-full mx-auto sm:hidden" />
+
+            {/* Top Author Row */}
+            <div className="flex items-center justify-between gap-3">
+              <button
+                type="button"
+                onClick={() => {
+                  stopNoteAudio();
+                  const uid = liveActiveFriendNote.userId;
+                  setActiveFriendNote(null);
+                  onOpenProfile(uid);
+                }}
+                className="flex items-center gap-2.5 min-w-0 text-right"
+              >
+                <Avatar
+                  src={usersMap[liveActiveFriendNote.userId]?.avatar || liveActiveFriendNote.avatar}
+                  name={usersMap[liveActiveFriendNote.userId]?.fullName || liveActiveFriendNote.fullName}
+                  size="sm"
+                />
+                <div className="min-w-0">
+                  <UserNameBadge
+                    name={usersMap[liveActiveFriendNote.userId]?.fullName || liveActiveFriendNote.fullName}
+                    verified={Boolean(
+                      usersMap[liveActiveFriendNote.userId]?.verified ?? liveActiveFriendNote.verified
+                    )}
+                    className="text-xs font-bold text-white"
+                  />
+                  <p className="text-[11px] text-zinc-400 truncate">
+                    <span dir="ltr">@{liveActiveFriendNote.username}</span> ·{' '}
+                    {formatNoteTimeAgo(liveActiveFriendNote.createdAt)}
+                  </p>
+                </div>
+              </button>
+
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => handleToggleNoteLike(liveActiveFriendNote)}
+                  aria-label="إعجاب بالملاحظة"
+                  className="min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center text-white hover:bg-zinc-900 transition-transform active:scale-90"
+                >
+                  <HeartIcon
+                    filled={Boolean(liveActiveFriendNote.likes?.[currentUser.id])}
+                    className="w-5 h-5"
+                  />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    stopNoteAudio();
+                    setActiveFriendNote(null);
+                  }}
+                  aria-label="إغلاق"
+                  className="min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center text-zinc-400 hover:text-white"
+                >
+                  <CloseIcon className="w-5 h-5" />
+                </button>
+              </div>
+            </div>
+
+            {/* Large Thought Bubble Preview */}
+            <div className="flex flex-col items-center py-1">
+              <div className="flex flex-col items-center">
+                <div className="max-w-[260px] px-4 py-3 rounded-3xl bg-[#262626] border border-white/10 shadow-[0_8px_24px_rgba(0,0,0,0.6)] text-center space-y-1.5">
+                  {liveActiveFriendNote.soundTrack && (
+                    <button
+                      type="button"
+                      onClick={() => setFriendNoteAudioMuted((m) => !m)}
+                      className="w-full flex items-center justify-center gap-2 px-3 py-1.5 rounded-2xl bg-black/40 border border-white/10 text-xs text-sky-300 font-semibold"
+                    >
+                      <svg viewBox="0 0 24 24" fill="currentColor" className="w-3.5 h-3.5 shrink-0">
+                        <path d="M12 3v10.55A4 4 0 1014 17V7h4V3h-6z" />
+                      </svg>
+                      <span className="truncate">{liveActiveFriendNote.soundTrack.title}</span>
+                      <span className="text-[10px] text-zinc-400 shrink-0">
+                        {friendNoteAudioMuted ? '🔇' : '🔊'}
+                      </span>
+                    </button>
+                  )}
+                  {liveActiveFriendNote.text && (
+                    <p className="text-sm text-white font-medium emoji-native leading-relaxed">
+                      {liveActiveFriendNote.text}
+                    </p>
+                  )}
+                </div>
+                <div className="flex flex-col items-end w-20 -mt-1 mb-1">
+                  <span className="w-3 h-3 rounded-full bg-[#262626] border border-white/10" />
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#262626] border border-white/10 mt-0.5 ml-2" />
+                </div>
+              </div>
+              <Avatar
+                src={usersMap[liveActiveFriendNote.userId]?.avatar || liveActiveFriendNote.avatar}
+                name={usersMap[liveActiveFriendNote.userId]?.fullName || liveActiveFriendNote.fullName}
+                size="xl"
+              />
+            </div>
+
+            {/* Quick Emoji Reactions */}
+            <div className="flex items-center justify-center gap-2.5">
+              {['❤️', '😂', '😮', '🔥', '👏'].map((emo) => (
+                <button
+                  key={emo}
+                  type="button"
+                  disabled={sendingNoteReply}
+                  onClick={() => sendNoteReplyText(emo)}
+                  className="w-11 h-11 rounded-full bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 flex items-center justify-center text-xl emoji-native transition-transform active:scale-90"
+                >
+                  {emo}
+                </button>
+              ))}
+            </div>
+
+            {/* Reply Input */}
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={noteReplyDraft}
+                onChange={(e) => setNoteReplyDraft(e.target.value)}
+                placeholder={`إرسال رسالة لـ ${liveActiveFriendNote.fullName}...`}
+                className="flex-1 h-11 px-4 rounded-2xl bg-zinc-900 border border-zinc-800 text-xs text-white placeholder:text-zinc-500 emoji-native focus:outline-none focus:border-[#0095F6]"
+              />
+              <button
+                type="submit"
+                disabled={sendingNoteReply || !noteReplyDraft.trim()}
+                aria-label="إرسال الرد"
+                className="w-11 h-11 rounded-2xl bg-[#0095F6] hover:bg-[#1877F2] disabled:opacity-45 text-white flex items-center justify-center shrink-0"
+              >
+                <SendArrowIcon className="w-4 h-4" />
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>

@@ -80,9 +80,9 @@ export function usePullToRefresh({
 
     const isAtTop = () => {
       if (targetEl) {
-        return targetEl.scrollTop <= 2;
+        return targetEl.scrollTop <= 0.5;
       }
-      return (window.scrollY || document.documentElement.scrollTop || 0) <= 2;
+      return (window.scrollY || document.documentElement.scrollTop || 0) <= 0.5;
     };
 
     const resetGesture = () => {
@@ -241,7 +241,7 @@ export function PullToRefreshIndicator({
       aria-live="polite"
       aria-label="تحديث المحتوى"
     >
-      <div className="w-10 h-10 rounded-full bg-zinc-900/95 border border-zinc-700/80 shadow-[0_8px_24px_rgba(0,0,0,0.65)] backdrop-blur-md flex items-center justify-center">
+      <div className="w-10 h-10 rounded-full bg-white/95 dark:bg-zinc-900/95 border border-zinc-200 dark:border-zinc-700/80 shadow-[0_8px_24px_rgba(0,0,0,0.22)] dark:shadow-[0_8px_24px_rgba(0,0,0,0.65)] backdrop-blur-md flex items-center justify-center">
         <svg
           className={`w-6 h-6 ${refreshing ? 'animate-spin' : ''}`}
           viewBox="0 0 24 24"
@@ -254,7 +254,7 @@ export function PullToRefreshIndicator({
             cy="12"
             r={radius}
             fill="none"
-            stroke="rgba(255,255,255,0.14)"
+            className="stroke-zinc-200 dark:stroke-white/15"
             strokeWidth="2.4"
           />
           <circle
@@ -262,7 +262,7 @@ export function PullToRefreshIndicator({
             cy="12"
             r={radius}
             fill="none"
-            stroke={progress >= 1 || refreshing ? '#38bdf8' : '#ffffff'}
+            className={progress >= 1 || refreshing ? 'stroke-[#0095F6]' : 'stroke-zinc-800 dark:stroke-white'}
             strokeWidth="2.4"
             strokeLinecap="round"
             strokeDasharray={`${dashLength} ${circumference}`}

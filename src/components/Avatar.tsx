@@ -58,7 +58,9 @@ export const Avatar: React.FC<AvatarProps> = ({
   const inner = (
     <div
       className={`${sizeClasses} rounded-full overflow-hidden ${
-        hasImage ? 'bg-zinc-900 border border-zinc-800' : `${getAvatarGradient(name || 'ف')} border border-white/15`
+        hasImage
+          ? 'bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800'
+          : `${getAvatarGradient(name || 'ف')} border border-white/15`
       } flex items-center justify-center shrink-0 select-none ${
         !hasStory ? className : ''
       }`}
@@ -67,6 +69,7 @@ export const Avatar: React.FC<AvatarProps> = ({
         <img
           src={safeSrc}
           alt={name}
+          decoding="async"
           referrerPolicy="no-referrer"
           onError={() => setImgError(true)}
           className="w-full h-full object-cover"
@@ -81,11 +84,11 @@ export const Avatar: React.FC<AvatarProps> = ({
     <div
       className={`p-[2.5px] rounded-full shrink-0 ${
         storyViewed
-          ? 'bg-zinc-700'
+          ? 'bg-zinc-300 dark:bg-zinc-700'
           : 'bg-gradient-to-tr from-amber-500 via-rose-500 to-fuchsia-600'
       } ${className}`}
     >
-      <div className="p-[2px] rounded-full bg-black">{inner}</div>
+      <div className="p-[2px] rounded-full bg-white dark:bg-black">{inner}</div>
     </div>
   ) : (
     inner

@@ -11,7 +11,7 @@ self.addEventListener('push', (event) => {
   let payload = {
     title: 'فلوستا - Flosta',
     body: 'لديك إشعار جديد',
-    icon: '/src/assets/images/flosta_logo_avatar_1796978507762.jpg',
+    icon: '/pwa-192x192.png',
     data: { url: '/' },
   };
 

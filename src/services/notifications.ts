@@ -91,22 +91,24 @@ export function triggerSystemBrowserNotification(title: string, body: string, ic
   if (typeof window === 'undefined' || !('Notification' in window)) return;
   if (Notification.permission !== 'granted') return;
 
+  const resolvedIcon = icon || '/pwa-192x192.png';
   try {
     if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
       navigator.serviceWorker.ready
         .then((reg) =>
           reg.showNotification(title, {
             body,
-            icon: icon || '/src/assets/images/flosta_logo_avatar_1796978507762.jpg',
+            icon: resolvedIcon,
+            badge: '/pwa-192x192.png',
             dir: 'rtl',
             lang: 'ar',
           })
         )
         .catch(() => {
-          new Notification(title, { body, icon });
+          new Notification(title, { body, icon: resolvedIcon, dir: 'rtl', lang: 'ar' });
         });
     } else {
-      new Notification(title, { body, icon });
+      new Notification(title, { body, icon: resolvedIcon, dir: 'rtl', lang: 'ar' });
     }
   } catch {
     // Ignore restricted iframe notification context errors safely

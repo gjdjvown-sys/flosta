@@ -1,9 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { getCloudinaryAudioUrl } from '../lib/cloudinary';
 import { db, getChatId, push, ref, remove, set, update } from '../lib/firebase';
 import { getStoryFontClass, getStoryTextVisuals } from '../lib/storyStyles';
 import { sanitizeMediaUrl } from '../lib/urlSafety';
 import { sendPushNotification } from '../services/notifications';
-import { FlostaUser, StoryItem, StoryQuestionAnswer } from '../types';
+import { FlostaUser, ReelSoundTrack, StoryItem, StoryQuestionAnswer } from '../types';
 import { Avatar, UserNameBadge } from './Avatar';
 import { SharedQaDraft } from './CreateModal';
 import { CloseIcon, HeartIcon, MoreDotsIcon, SendArrowIcon, ShareIcon } from './Icons';
@@ -20,6 +21,7 @@ interface StoryViewerProps {
   onClose: () => void;
   onOpenProfile: (userId: string) => void;
   onShareQaToStory: (draft: SharedQaDraft) => void;
+  onUseSound?: (sound: ReelSoundTrack, targetKind: 'reel' | 'story') => void;
   onBlockUser: (targetUserId: string) => Promise<void> | void;
   onOpenReport: (target: ReportTarget) => void;
   onViewed?: (storyId: string) => void;
@@ -37,6 +39,7 @@ export const StoryViewer: React.FC<StoryViewerProps> = ({
   onClose,
   onOpenProfile,
   onShareQaToStory,
+  onUseSound,
   onBlockUser,
   onOpenReport,
   onViewed,
@@ -57,6 +60,7 @@ export const StoryViewer: React.FC<StoryViewerProps> = ({
   const [shareOpen, setShareOpen] = useState(false);
   const [qaAnswersOpen, setQaAnswersOpen] = useState(false);
   const [storyMenuOpen, setStoryMenuOpen] = useState(false);
+  const [soundSheetOpen, setSoundSheetOpen] = useState(false);
   const [muted, setMuted] = useState(false);
 
   const [replyText, setReplyText] = useState('');
@@ -70,12 +74,16 @@ export const StoryViewer: React.FC<StoryViewerProps> = ({
   const [burstEmojis, setBurstEmojis] = useState<{ id: number; char: string; left: number }[]>([]);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const musicAudioRef = useRef<HTMLAudioElement | null>(null);
   const pointerDownAtRef = useRef<number>(0);
 
   const currentGroup = storyGroups[groupIndex] || [];
   const currentStory = currentGroup[storyIndex];
   const author = currentStory ? usersMap[currentStory.userId] : undefined;
   const isOwnStory = currentStory?.userId === currentUser.id;
+  const storyMusicUrl = currentStory?.soundTrack?.sourceAudioUrl
+    ? sanitizeMediaUrl(getCloudinaryAudioUrl(currentStory.soundTrack.sourceAudioUrl))
+    : '';
   const isPaused =
     isHolding ||
     replyFocused ||
@@ -83,7 +91,8 @@ export const StoryViewer: React.FC<StoryViewerProps> = ({
     viewersOpen ||
     shareOpen ||
     qaAnswersOpen ||
-    storyMenuOpen;
+    storyMenuOpen ||
+    soundSheetOpen;
 
   const goNext = () => {
     if (storyIndex < currentGroup.length - 1) {
@@ -125,13 +134,23 @@ export const StoryViewer: React.FC<StoryViewerProps> = ({
 
   useEffect(() => {
     const vid = videoRef.current;
-    if (!vid) return;
-    if (isPaused) {
-      vid.pause();
-    } else {
-      vid.play().catch(() => undefined);
+    if (vid) {
+      if (isPaused) {
+        vid.pause();
+      } else {
+        vid.play().catch(() => undefined);
+      }
     }
-  }, [isPaused, currentStory?.id]);
+    const audioEl = musicAudioRef.current;
+    if (audioEl) {
+      if (isPaused || !storyMusicUrl) {
+        audioEl.pause();
+      } else {
+        audioEl.muted = muted;
+        audioEl.play().catch(() => undefined);
+      }
+    }
+  }, [isPaused, currentStory?.id, storyMusicUrl, muted]);
 
   useEffect(() => {
     if (!currentStory || isPaused) return;
@@ -481,7 +500,7 @@ export const StoryViewer: React.FC<StoryViewerProps> = ({
           </button>
 
           <div className="flex items-center gap-1">
-            {currentStory.mediaType === 'video' && (
+            {(currentStory.mediaType === 'video' || Boolean(storyMusicUrl)) && (
               <button
                 type="button"
                 onClick={() => setMuted((m) => !m)}
@@ -533,6 +552,40 @@ export const StoryViewer: React.FC<StoryViewerProps> = ({
           </div>
         </div>
 
+        {/* Attached Reel Music Pill & Synced Audio Element */}
+        {storyMusicUrl && currentStory.soundTrack && (
+          <>
+            <audio
+              ref={musicAudioRef}
+              key={storyMusicUrl}
+              src={storyMusicUrl}
+              autoPlay
+              loop
+              muted={muted}
+              playsInline
+            />
+            <div
+              className={`absolute top-[74px] right-3 z-30 transition-opacity duration-150 ${
+                isHolding ? 'opacity-0 pointer-events-none' : 'opacity-100'
+              }`}
+            >
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setSoundSheetOpen(true);
+                }}
+                className="inline-flex items-center gap-2 max-w-[260px] px-3 py-1 rounded-full bg-black/55 hover:bg-black/75 backdrop-blur-md border border-white/20 text-[11px] text-white shadow-lg"
+              >
+                <svg viewBox="0 0 24 24" fill="currentColor" className="w-3.5 h-3.5 text-sky-400 shrink-0">
+                  <path d="M12 3v10.55A4 4 0 1014 17V7h4V3h-6z" />
+                </svg>
+                <span className="truncate font-semibold">{currentStory.soundTrack.title}</span>
+              </button>
+            </div>
+          </>
+        )}
+
         {/* Media Layer */}
         <div className="w-full h-full flex items-center justify-center relative">
           {currentStory.mediaType === 'text' ? null : currentStory.mediaType === 'video' ? (
@@ -540,7 +593,7 @@ export const StoryViewer: React.FC<StoryViewerProps> = ({
               ref={videoRef}
               src={sanitizeMediaUrl(currentStory.mediaUrl)}
               autoPlay
-              muted={muted}
+              muted={muted || Boolean(storyMusicUrl)}
               playsInline
               onLoadedMetadata={handleVideoLoaded}
               onTimeUpdate={handleVideoTimeUpdate}
@@ -1253,6 +1306,69 @@ export const StoryViewer: React.FC<StoryViewerProps> = ({
                 className="w-full px-4 py-3.5 rounded-xl hover:bg-zinc-900 text-right text-sm text-zinc-400 transition-colors"
               >
                 إلغاء
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Story Sound Reuse Sheet */}
+        {soundSheetOpen && currentStory.soundTrack && (
+          <div
+            className="absolute inset-0 z-40 bg-black/75 backdrop-blur-sm flex items-end"
+            onClick={() => setSoundSheetOpen(false)}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full bg-zinc-950 border-t border-zinc-800 rounded-t-3xl p-5 space-y-3"
+            >
+              <div className="w-10 h-1 bg-zinc-700 rounded-full mx-auto mb-1" />
+              <div className="flex items-center gap-3">
+                <Avatar
+                  src={currentStory.soundTrack.authorAvatar}
+                  name={currentStory.soundTrack.authorName}
+                  size="md"
+                />
+                <div className="min-w-0 flex-1">
+                  <p className="text-sm font-bold text-white truncate">
+                    {currentStory.soundTrack.title}
+                  </p>
+                  <p className="text-xs text-zinc-400 truncate" dir="ltr">
+                    @{currentStory.soundTrack.authorUsername}
+                  </p>
+                </div>
+              </div>
+              {onUseSound && (
+                <div className="space-y-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const snd = currentStory.soundTrack!;
+                      setSoundSheetOpen(false);
+                      onUseSound(snd, 'story');
+                    }}
+                    className="w-full h-11 rounded-xl bg-[#0095F6] hover:bg-[#1877F2] text-white text-xs font-bold"
+                  >
+                    استخدام هذه الموسيقى في قصتي
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const snd = currentStory.soundTrack!;
+                      setSoundSheetOpen(false);
+                      onUseSound(snd, 'reel');
+                    }}
+                    className="w-full h-11 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-white text-xs font-bold"
+                  >
+                    استخدام هذه الموسيقى في ريلز
+                  </button>
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={() => setSoundSheetOpen(false)}
+                className="w-full h-10 rounded-xl text-xs font-semibold text-zinc-400 hover:text-white"
+              >
+                إغلاق
               </button>
             </div>
           </div>

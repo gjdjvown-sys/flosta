@@ -126,6 +126,38 @@ export function getCloudinaryVideoPosterUrl(url: string): string {
 }
 
 /**
+ * Extracts a lightweight MP3 audio stream URL from a Cloudinary video URL so Reels & Stories
+ * can play another Reel's music track cleanly without downloading a second full video.
+ */
+export function getCloudinaryAudioUrl(url: string): string {
+  if (!url || typeof url !== 'string') return '';
+  if (!url.includes('res.cloudinary.com') || !url.includes('/video/upload/')) {
+    return url;
+  }
+  const marker = '/video/upload/';
+  const idx = url.indexOf(marker);
+  if (idx === -1) return url;
+  const prefix = url.slice(0, idx + marker.length);
+  let rest = url.slice(idx + marker.length);
+  let keptTransforms: string[] = [];
+  if (/^(so_|eo_|f_|q_|w_|h_|c_)/.test(rest)) {
+    const slashIdx = rest.indexOf('/');
+    if (slashIdx !== -1) {
+      keptTransforms = rest
+        .slice(0, slashIdx)
+        .split(',')
+        .filter((part) => part.startsWith('so_') || part.startsWith('eo_'));
+      rest = rest.slice(slashIdx + 1);
+    }
+  }
+  const cleanWithoutQuery = rest.split('?')[0];
+  const mp3Rest = cleanWithoutQuery.replace(/\.[a-zA-Z0-9]+$/, '.mp3');
+  const finalRest = mp3Rest.endsWith('.mp3') ? mp3Rest : `${mp3Rest}.mp3`;
+  const transformSegment = ['f_mp3', 'q_auto', ...keptTransforms].join(',');
+  return `${prefix}${transformSegment}/${finalRest}`;
+}
+
+/**
  * Trims a video file client-side to [startSec, endSec] (max 30s) when supported by browser MediaRecorder.
  * Returns a trimmed Blob ready to upload directly to Cloudinary.
  */

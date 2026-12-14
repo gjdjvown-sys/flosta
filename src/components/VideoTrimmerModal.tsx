@@ -1,11 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { trimVideoSegmentClientSide } from '../lib/cloudinary';
 import { CloseIcon } from './Icons';
 
 interface VideoTrimmerModalProps {
   file: File;
   duration: number;
   maxDuration?: number;
+  initialStart?: number;
+  initialEnd?: number;
   onCancel: () => void;
   onConfirm: (result: {
     blob: Blob;
@@ -20,17 +21,23 @@ export const VideoTrimmerModal: React.FC<VideoTrimmerModalProps> = ({
   file,
   duration,
   maxDuration = 30,
+  initialStart = 0,
+  initialEnd,
   onCancel,
   onConfirm,
 }) => {
   const safeDuration = Math.max(1, duration);
+  const resolvedStart = Math.max(0, Math.min(initialStart, safeDuration - 0.5));
+  const resolvedEnd =
+    typeof initialEnd === 'number' && initialEnd > resolvedStart + 0.5
+      ? Math.min(safeDuration, Math.min(resolvedStart + maxDuration, initialEnd))
+      : Math.min(safeDuration, resolvedStart + maxDuration);
+
   const [previewUrl] = useState(() => URL.createObjectURL(file));
-  const [trimStart, setTrimStart] = useState(0);
-  const [trimEnd, setTrimEnd] = useState(Math.min(safeDuration, maxDuration));
-  const [currentTime, setCurrentTime] = useState(0);
-  const [trimming, setTrimming] = useState(false);
-  const [trimProgress, setTrimProgress] = useState(0);
-  const [error, setError] = useState('');
+  const [trimStart, setTrimStart] = useState(resolvedStart);
+  const [trimEnd, setTrimEnd] = useState(resolvedEnd);
+  const [currentTime, setCurrentTime] = useState(resolvedStart);
+  const [paused, setPaused] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
 
@@ -39,6 +46,14 @@ export const VideoTrimmerModal: React.FC<VideoTrimmerModalProps> = ({
       URL.revokeObjectURL(previewUrl);
     };
   }, [previewUrl]);
+
+  const handleLoadedMetadata = () => {
+    const vid = videoRef.current;
+    if (!vid) return;
+    if (resolvedStart > 0) {
+      vid.currentTime = resolvedStart;
+    }
+  };
 
   const handleTimeUpdate = () => {
     const vid = videoRef.current;
@@ -50,7 +65,7 @@ export const VideoTrimmerModal: React.FC<VideoTrimmerModalProps> = ({
   };
 
   const handleStartChange = (nextStart: number) => {
-    const clampedStart = Math.max(0, Math.min(nextStart, safeDuration - 1));
+    const clampedStart = Math.max(0, Math.min(nextStart, safeDuration - 0.5));
     setTrimStart(clampedStart);
     if (trimEnd <= clampedStart + 0.5) {
       setTrimEnd(Math.min(safeDuration, clampedStart + 1));
@@ -63,7 +78,7 @@ export const VideoTrimmerModal: React.FC<VideoTrimmerModalProps> = ({
   };
 
   const handleEndChange = (nextEnd: number) => {
-    const clampedEnd = Math.min(safeDuration, Math.max(1, nextEnd));
+    const clampedEnd = Math.min(safeDuration, Math.max(0.5, nextEnd));
     setTrimEnd(clampedEnd);
     if (trimStart >= clampedEnd - 0.5) {
       setTrimStart(Math.max(0, clampedEnd - 1));
@@ -71,45 +86,45 @@ export const VideoTrimmerModal: React.FC<VideoTrimmerModalProps> = ({
       setTrimStart(Math.max(0, clampedEnd - maxDuration));
     }
     if (videoRef.current) {
-      videoRef.current.currentTime = Math.max(0, clampedEnd - 1.5);
+      videoRef.current.currentTime = Math.max(0, clampedEnd - 1.2);
     }
   };
 
-  const selectedLength = Math.max(0, trimEnd - trimStart);
-
-  const handleConfirm = async () => {
-    if (trimming) return;
-    setError('');
-    setTrimming(true);
-    setTrimProgress(0);
-    try {
-      const { blob, trimmedClientSide } = await trimVideoSegmentClientSide(
-        file,
-        trimStart,
-        trimEnd,
-        setTrimProgress
-      );
-      const outPreviewUrl = URL.createObjectURL(blob);
-      onConfirm({
-        blob,
-        previewUrl: outPreviewUrl,
-        trimStart,
-        trimEnd,
-        trimmedClientSide,
-      });
-    } catch {
-      setError('تعذر قص الفيديو في المتصفح، سيتم تطبيق القص السحابي عند الرفع.');
-      const fallbackUrl = URL.createObjectURL(file);
-      onConfirm({
-        blob: file,
-        previewUrl: fallbackUrl,
-        trimStart,
-        trimEnd,
-        trimmedClientSide: false,
-      });
-    } finally {
-      setTrimming(false);
+  const applyQuickPreset = (presetSeconds: number) => {
+    const nextLen = Math.min(maxDuration, safeDuration, presetSeconds);
+    const nextStart = Math.min(trimStart, Math.max(0, safeDuration - nextLen));
+    const nextEnd = Math.min(safeDuration, nextStart + nextLen);
+    setTrimStart(nextStart);
+    setTrimEnd(nextEnd);
+    if (videoRef.current) {
+      videoRef.current.currentTime = nextStart;
     }
+  };
+
+  const togglePreviewPlay = () => {
+    const vid = videoRef.current;
+    if (!vid) return;
+    if (vid.paused) {
+      vid.play().catch(() => undefined);
+      setPaused(false);
+    } else {
+      vid.pause();
+      setPaused(true);
+    }
+  };
+
+  const selectedLength = Math.max(0.5, trimEnd - trimStart);
+
+  // Instant smart trim: keeps original high-quality stream & trims edge-side on upload with zero browser wait
+  const handleConfirm = () => {
+    const outPreviewUrl = URL.createObjectURL(file);
+    onConfirm({
+      blob: file,
+      previewUrl: outPreviewUrl,
+      trimStart,
+      trimEnd,
+      trimmedClientSide: false,
+    });
   };
 
   return (
@@ -118,31 +133,45 @@ export const VideoTrimmerModal: React.FC<VideoTrimmerModalProps> = ({
         <div className="px-4 py-3.5 border-b border-zinc-800 flex items-center justify-between">
           <button
             type="button"
-            disabled={trimming}
             onClick={onCancel}
             aria-label="إلغاء القص"
-            className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-full text-zinc-400 hover:text-white disabled:opacity-40"
+            className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-full text-zinc-400 hover:text-white"
           >
             <CloseIcon className="w-5 h-5" />
           </button>
           <div className="text-center">
-            <h3 className="text-sm font-display font-bold text-white">أداة قص الريلز</h3>
-            <p className="text-[11px] text-amber-400">الحد الأقصى لمقطع الريلز هو {maxDuration} ثانية</p>
+            <h3 className="text-sm font-display font-bold text-white">قص الفيديو الذكي</h3>
+            <p className="text-[11px] text-emerald-400">
+              حفظ فوري بدون انتظار وبنفس الجودة · حتى {maxDuration} ثانية
+            </p>
           </div>
           <span className="w-9" />
         </div>
 
         <div className="p-4 space-y-4">
-          <div className="relative rounded-2xl overflow-hidden bg-black border border-zinc-800 aspect-[9/12] max-h-72 mx-auto flex items-center justify-center">
+          <div
+            onClick={togglePreviewPlay}
+            className="relative rounded-2xl overflow-hidden bg-black border border-zinc-800 aspect-[9/12] max-h-72 mx-auto flex items-center justify-center cursor-pointer"
+          >
             <video
               ref={videoRef}
               src={previewUrl}
               autoPlay
               loop
               playsInline
+              onLoadedMetadata={handleLoadedMetadata}
               onTimeUpdate={handleTimeUpdate}
               className="w-full h-full object-contain"
             />
+            {paused && (
+              <div className="absolute inset-0 flex items-center justify-center bg-black/30 pointer-events-none">
+                <div className="w-12 h-12 rounded-full bg-black/70 border border-white/20 flex items-center justify-center text-white">
+                  <svg viewBox="0 0 24 24" fill="currentColor" className="w-6 h-6 translate-x-0.5">
+                    <path d="M8 5v14l11-7z" />
+                  </svg>
+                </div>
+              </div>
+            )}
             <div className="absolute bottom-2.5 right-2.5 px-2.5 py-1 rounded-full bg-black/75 border border-white/15 text-[11px] font-mono-num text-white">
               {currentTime.toFixed(1)}ث / {safeDuration.toFixed(1)}ث
             </div>
@@ -155,6 +184,23 @@ export const VideoTrimmerModal: React.FC<VideoTrimmerModalProps> = ({
                 المدة المختارة: {selectedLength.toFixed(1)} ثانية
               </span>
             </div>
+
+            {safeDuration > 10 && (
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {[10, 15, 30]
+                  .filter((sec) => sec <= maxDuration && sec <= safeDuration + 1)
+                  .map((sec) => (
+                    <button
+                      key={sec}
+                      type="button"
+                      onClick={() => applyQuickPreset(sec)}
+                      className="px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-[11px] font-semibold text-zinc-200 transition-colors"
+                    >
+                      {sec} ثانية
+                    </button>
+                  ))}
+              </div>
+            )}
 
             {/* Visual Timeline Window */}
             <div className="relative h-2.5 rounded-full bg-zinc-800 overflow-hidden">
@@ -175,9 +221,8 @@ export const VideoTrimmerModal: React.FC<VideoTrimmerModalProps> = ({
               <input
                 type="range"
                 min={0}
-                max={Math.max(0, safeDuration - 1)}
+                max={Math.max(0, safeDuration - 0.5)}
                 step={0.1}
-                disabled={trimming}
                 value={trimStart}
                 onChange={(e) => handleStartChange(Number(e.target.value))}
                 className="w-full accent-[#0095F6]"
@@ -191,10 +236,9 @@ export const VideoTrimmerModal: React.FC<VideoTrimmerModalProps> = ({
               </div>
               <input
                 type="range"
-                min={1}
+                min={0.5}
                 max={safeDuration}
                 step={0.1}
-                disabled={trimming}
                 value={trimEnd}
                 onChange={(e) => handleEndChange(Number(e.target.value))}
                 className="w-full accent-fuchsia-500"
@@ -202,39 +246,20 @@ export const VideoTrimmerModal: React.FC<VideoTrimmerModalProps> = ({
             </label>
           </div>
 
-          {trimming && (
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between text-xs text-sky-400">
-                <span>جاري قص المقطع تمهيداً للرفع...</span>
-                <span className="font-mono-num">{trimProgress}%</span>
-              </div>
-              <div className="h-2 rounded-full bg-zinc-900 overflow-hidden">
-                <div
-                  className="h-full bg-[#0095F6] transition-all duration-150"
-                  style={{ width: `${trimProgress}%` }}
-                />
-              </div>
-            </div>
-          )}
-
-          {error && <p className="text-xs text-rose-400">{error}</p>}
-
           <div className="grid grid-cols-2 gap-2.5">
             <button
               type="button"
-              disabled={trimming}
               onClick={onCancel}
-              className="h-11 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs font-semibold text-zinc-300 disabled:opacity-40"
+              className="h-11 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs font-semibold text-zinc-300"
             >
               إلغاء
             </button>
             <button
               type="button"
-              disabled={trimming}
               onClick={handleConfirm}
-              className="h-11 rounded-xl bg-[#0095F6] hover:bg-[#1877F2] disabled:opacity-50 text-xs font-bold text-white"
+              className="h-11 rounded-xl bg-[#0095F6] hover:bg-[#1877F2] text-xs font-bold text-white"
             >
-              {trimming ? 'جاري القص...' : 'اعتماد الجزء المقصوص'}
+              حفظ القص فوراً
             </button>
           </div>
         </div>

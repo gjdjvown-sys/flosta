@@ -217,6 +217,167 @@ export function buildCreatorReelEngagement(reelOrdinal: number, baseTime = Date.
   };
 }
 
+export function buildDefaultSeedSnapshot(baseNow = Date.now(), officialPasswordHash = ''): {
+  users: Record<string, FlostaUser>;
+  posts: Record<string, PostItem>;
+  stories: Record<string, StoryItem>;
+} {
+  const officialUsers: Record<string, FlostaUser> = {
+    [OFFICIAL_IDS.TREASURY]: {
+      id: OFFICIAL_IDS.TREASURY,
+      username: 'flosta',
+      fullName: 'فلوستا الرسمي',
+      bio: 'الحساب الرسمي لمنصة فلوستا · الخزينة الرئيسية واستقبال البلاغات',
+      avatar: ASSET_IMAGES.FLOSTA_LOGO,
+      passwordHash: officialPasswordHash,
+      verified: true,
+      isOfficial: true,
+      officialRole: 'treasury',
+      followersCount: 1_000_000,
+      followingIds: {},
+      followerIds: {},
+      points: 0,
+      coins: 500_000,
+      usdBalance: 0,
+      createdAt: baseNow - 86_400_000 * 30,
+    },
+    [OFFICIAL_IDS.AGENT]: {
+      id: OFFICIAL_IDS.AGENT,
+      username: 'flosta_agent',
+      fullName: 'وكيل فلوستا المالي',
+      bio: 'الوكيل المالي المعتمد لسحب الأرباح · شام كاش، سيريتل، MTN، الهرم، USDT',
+      avatar: ASSET_IMAGES.FLOSTA_AGENT,
+      passwordHash: officialPasswordHash,
+      verified: true,
+      isOfficial: true,
+      officialRole: 'agent',
+      followersCount: 100_000,
+      followingIds: {},
+      followerIds: {},
+      points: 0,
+      coins: 0,
+      usdBalance: 0,
+      createdAt: baseNow - 86_400_000 * 28,
+    },
+    [OFFICIAL_IDS.AI]: {
+      id: OFFICIAL_IDS.AI,
+      username: 'flosta_ai',
+      fullName: 'Flosta AI',
+      bio: 'مساعدك الذكي المرح في فلوستا · دردشة عربية وتصميم صور بالذكاء الاصطناعي',
+      avatar: ASSET_IMAGES.FLOSTA_AI,
+      passwordHash: officialPasswordHash,
+      verified: true,
+      isOfficial: true,
+      officialRole: 'ai',
+      followersCount: 500_000,
+      followingIds: {},
+      followerIds: {},
+      points: 0,
+      coins: 0,
+      usdBalance: 0,
+      createdAt: baseNow - 86_400_000 * 25,
+    },
+  };
+
+  const fanUsers: Record<string, FlostaUser> = {};
+  VIRTUAL_FAN_PROFILES.forEach((fan, idx) => {
+    fanUsers[fan.id] = {
+      id: fan.id,
+      username: fan.username,
+      fullName: fan.fullName,
+      bio: fan.bio,
+      avatar: '',
+      passwordHash: '',
+      verified: Boolean(fan.verified),
+      isVirtualFan: true,
+      followersCount: fan.followersCount,
+      followingIds: { [OFFICIAL_IDS.TREASURY]: true },
+      followerIds: {},
+      points: 0,
+      coins: 0,
+      usdBalance: 0,
+      createdAt: baseNow - 86_400_000 * (20 - (idx % 14)),
+    };
+  });
+
+  const reelBoost = buildCreatorReelEngagement(1, baseNow - 4_200_000);
+  const posts: Record<string, PostItem> = {
+    seed_post_1: {
+      id: 'seed_post_1',
+      userId: OFFICIAL_IDS.TREASURY,
+      type: 'post',
+      mediaUrl: ASSET_IMAGES.FEED_NIGHT,
+      mediaType: 'image',
+      caption: 'أهلاً بكم في فلوستا — عالمكم الجديد للتصوير والريلز والبث المباشر والمكافآت الفورية.',
+      likes: { [OFFICIAL_IDS.AI]: true, [OFFICIAL_IDS.AGENT]: true },
+      comments: {
+        seed_c1: {
+          id: 'seed_c1',
+          userId: OFFICIAL_IDS.AI,
+          text: 'نورتوا فلوستا! جاهز لتصميم صوركم والإجابة عن أفكاركم في أي وقت.',
+          createdAt: baseNow - 3_600_000,
+        },
+      },
+      sharesCount: 42,
+      createdAt: baseNow - 7_200_000,
+    },
+    seed_post_2: {
+      id: 'seed_post_2',
+      userId: OFFICIAL_IDS.AI,
+      type: 'post',
+      mediaUrl: ASSET_IMAGES.FEED_COFFEE,
+      mediaType: 'image',
+      caption: 'صباح الإبداع والقهوة المختصة. أرسل لي أي فكرة في الخاص وسأصمم لك لوحتك فوراً.',
+      likes: { [OFFICIAL_IDS.TREASURY]: true },
+      comments: {},
+      sharesCount: 19,
+      createdAt: baseNow - 5_400_000,
+    },
+    seed_reel_1: {
+      id: 'seed_reel_1',
+      userId: OFFICIAL_IDS.TREASURY,
+      type: 'reel',
+      mediaUrl: ASSET_IMAGES.REEL_DUNES,
+      mediaType: 'image',
+      caption: 'لحظات الغروب الذهبي على الكثبان الرملية — شاركونا أجمل مقاطعكم في ريلز فلوستا.',
+      likes: reelBoost.likes,
+      baseLikesCount: reelBoost.baseLikesCount,
+      viewsCount: reelBoost.viewsCount,
+      comments: reelBoost.comments,
+      sharesCount: reelBoost.sharesCount,
+      autoBoosted: true,
+      createdAt: baseNow - 4_200_000,
+    },
+  };
+
+  const stories: Record<string, StoryItem> = {
+    seed_story_1: {
+      id: 'seed_story_1',
+      userId: OFFICIAL_IDS.TREASURY,
+      mediaUrl: ASSET_IMAGES.REEL_DUNES,
+      mediaType: 'image',
+      caption: 'مرحباً بكم في قصص فلوستا 24 ساعة',
+      createdAt: baseNow - 1_800_000,
+      expiresAt: baseNow + 86_400_000,
+    },
+    seed_story_2: {
+      id: 'seed_story_2',
+      userId: OFFICIAL_IDS.AI,
+      mediaUrl: ASSET_IMAGES.FEED_COFFEE,
+      mediaType: 'image',
+      caption: 'اسأل Flosta AI عن أي تصميم',
+      createdAt: baseNow - 1_200_000,
+      expiresAt: baseNow + 86_400_000,
+    },
+  };
+
+  return {
+    users: { ...officialUsers, ...fanUsers },
+    posts,
+    stories,
+  };
+}
+
 let seededOnce = false;
 
 export async function seedOfficialAccountsAndContent(): Promise<void> {
@@ -238,61 +399,11 @@ export async function seedOfficialAccountsAndContent(): Promise<void> {
     }
 
     const now = Date.now();
+    const seedSnapshot = buildDefaultSeedSnapshot(now, officialPasswordHash);
     const officialUsers: Record<string, FlostaUser> = {
-      [OFFICIAL_IDS.TREASURY]: {
-        id: OFFICIAL_IDS.TREASURY,
-        username: 'flosta',
-        fullName: 'فلوستا الرسمي',
-        bio: 'الحساب الرسمي لمنصة فلوستا · الخزينة الرئيسية واستقبال البلاغات',
-        avatar: ASSET_IMAGES.FLOSTA_LOGO,
-        passwordHash: officialPasswordHash,
-        verified: true,
-        isOfficial: true,
-        officialRole: 'treasury',
-        followersCount: 1_000_000,
-        followingIds: {},
-        followerIds: {},
-        points: 0,
-        coins: 500_000,
-        usdBalance: 0,
-        createdAt: now - 86_400_000 * 30,
-      },
-      [OFFICIAL_IDS.AGENT]: {
-        id: OFFICIAL_IDS.AGENT,
-        username: 'flosta_agent',
-        fullName: 'وكيل فلوستا المالي',
-        bio: 'الوكيل المالي المعتمد لسحب الأرباح · شام كاش، سيريتل، MTN، الهرم، USDT',
-        avatar: ASSET_IMAGES.FLOSTA_AGENT,
-        passwordHash: officialPasswordHash,
-        verified: true,
-        isOfficial: true,
-        officialRole: 'agent',
-        followersCount: 100_000,
-        followingIds: {},
-        followerIds: {},
-        points: 0,
-        coins: 0,
-        usdBalance: 0,
-        createdAt: now - 86_400_000 * 28,
-      },
-      [OFFICIAL_IDS.AI]: {
-        id: OFFICIAL_IDS.AI,
-        username: 'flosta_ai',
-        fullName: 'Flosta AI',
-        bio: 'مساعدك الذكي المرح في فلوستا · دردشة عربية وتصميم صور بالذكاء الاصطناعي',
-        avatar: ASSET_IMAGES.FLOSTA_AI,
-        passwordHash: officialPasswordHash,
-        verified: true,
-        isOfficial: true,
-        officialRole: 'ai',
-        followersCount: 500_000,
-        followingIds: {},
-        followerIds: {},
-        points: 0,
-        coins: 0,
-        usdBalance: 0,
-        createdAt: now - 86_400_000 * 25,
-      },
+      [OFFICIAL_IDS.TREASURY]: seedSnapshot.users[OFFICIAL_IDS.TREASURY],
+      [OFFICIAL_IDS.AGENT]: seedSnapshot.users[OFFICIAL_IDS.AGENT],
+      [OFFICIAL_IDS.AI]: seedSnapshot.users[OFFICIAL_IDS.AI],
     };
 
     const existingUsersSnap = await get(ref(db, 'users'));
@@ -350,77 +461,12 @@ export async function seedOfficialAccountsAndContent(): Promise<void> {
 
     const postsSnap = await get(ref(db, 'posts'));
     if (!postsSnap.exists()) {
-      const samplePosts: Record<string, PostItem> = {
-        seed_post_1: {
-          id: 'seed_post_1',
-          userId: OFFICIAL_IDS.TREASURY,
-          type: 'post',
-          mediaUrl: ASSET_IMAGES.FEED_NIGHT,
-          mediaType: 'image',
-          caption: 'أهلاً بكم في فلوستا — عالمكم الجديد للتصوير والريلز والبث المباشر والمكافآت الفورية.',
-          likes: { [OFFICIAL_IDS.AI]: true, [OFFICIAL_IDS.AGENT]: true },
-          comments: {
-            seed_c1: {
-              id: 'seed_c1',
-              userId: OFFICIAL_IDS.AI,
-              text: 'نورتوا فلوستا! جاهز لتصميم صوركم والإجابة عن أفكاركم في أي وقت.',
-              createdAt: now - 3_600_000,
-            },
-          },
-          sharesCount: 42,
-          createdAt: now - 7_200_000,
-        },
-        seed_post_2: {
-          id: 'seed_post_2',
-          userId: OFFICIAL_IDS.AI,
-          type: 'post',
-          mediaUrl: ASSET_IMAGES.FEED_COFFEE,
-          mediaType: 'image',
-          caption: 'صباح الإبداع والقهوة المختصة. أرسل لي أي فكرة في الخاص وسأصمم لك لوحتك فوراً.',
-          likes: { [OFFICIAL_IDS.TREASURY]: true },
-          comments: {},
-          sharesCount: 19,
-          createdAt: now - 5_400_000,
-        },
-        seed_reel_1: {
-          id: 'seed_reel_1',
-          userId: OFFICIAL_IDS.TREASURY,
-          type: 'reel',
-          mediaUrl: ASSET_IMAGES.REEL_DUNES,
-          mediaType: 'image',
-          caption: 'لحظات الغروب الذهبي على الكثبان الرملية — شاركونا أجمل مقاطعكم في ريلز فلوستا.',
-          likes: { [OFFICIAL_IDS.AI]: true, [OFFICIAL_IDS.AGENT]: true },
-          comments: {},
-          sharesCount: 84,
-          createdAt: now - 4_200_000,
-        },
-      };
-      updates['posts'] = samplePosts;
+      updates['posts'] = seedSnapshot.posts;
     }
 
     const storiesSnap = await get(ref(db, 'stories'));
     if (!storiesSnap.exists()) {
-      const sampleStories: Record<string, StoryItem> = {
-        seed_story_1: {
-          id: 'seed_story_1',
-          userId: OFFICIAL_IDS.TREASURY,
-          mediaUrl: ASSET_IMAGES.REEL_DUNES,
-          mediaType: 'image',
-          caption: 'مرحباً بكم في قصص فلوستا 24 ساعة',
-          createdAt: now - 1_800_000,
-          expiresAt: now + 86_400_000,
-        },
-        seed_story_2: {
-          id: 'seed_story_2',
-          userId: OFFICIAL_IDS.AI,
-          mediaUrl: ASSET_IMAGES.FEED_COFFEE,
-          mediaType: 'image',
-          caption: 'اسأل Flosta AI عن أي تصميم',
-          createdAt: now - 1_200_000,
-          expiresAt: now + 86_400_000,
-        },
-      };
-      updates['stories'] = sampleStories;
+      updates['stories'] = seedSnapshot.stories;
     }
 
     // Ensure @dbjshvs has at least 1,000 followers

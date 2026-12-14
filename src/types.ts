@@ -22,6 +22,8 @@ export interface FlostaUser {
   officialRole?: OfficialRole;
   followersCount: number;
   initialFollowersBoosted?: boolean;
+  isPrivate?: boolean;
+  followRequestIds?: Record<string, boolean>;
   followingIds: Record<string, boolean>;
   followerIds: Record<string, boolean>;
   blockedIds?: Record<string, boolean>;
@@ -111,6 +113,16 @@ export interface StoryMentionSticker {
   style?: 'dark' | 'gradient' | 'light';
 }
 
+export interface ReelSoundTrack {
+  sourceReelId: string;
+  sourceAudioUrl: string;
+  title: string;
+  authorId: string;
+  authorName: string;
+  authorUsername: string;
+  authorAvatar?: string;
+}
+
 export interface StoryItem {
   id: string;
   userId: string;
@@ -121,6 +133,7 @@ export interface StoryItem {
   filterCss?: string;
   trimStart?: number;
   trimEnd?: number;
+  soundTrack?: ReelSoundTrack;
   textLayers?: StoryTextLayer[];
   overlayText?: string;
   overlayColor?: string;
@@ -166,15 +179,47 @@ export interface PostComment {
   createdAt: number;
 }
 
+export type AiReelCategory = 'abu_sarhan' | 'couples' | 'comedy' | 'witty';
+export type AiReelMood = 'upbeat' | 'chill' | 'dramatic' | 'sarcastic';
+
+export interface AiReelPayload {
+  category: AiReelCategory;
+  categoryAr: string;
+  categoryEn: string;
+  speakerA?: string;
+  lineA: string;
+  speakerB?: string;
+  lineB?: string;
+  punchline: string;
+  emoji: string;
+  gradient: string;
+  audioMood: AiReelMood;
+  isAiGenerated: true;
+}
+
+export interface BackgroundUploadJob {
+  id: string;
+  kind: 'post' | 'reel' | 'story';
+  mediaType: 'image' | 'video' | 'text';
+  previewUrl: string;
+  progress: number;
+  status: 'uploading' | 'publishing' | 'done' | 'error';
+  errorMessage?: string;
+  caption?: string;
+}
+
 export interface PostItem {
   id: string;
   userId: string;
   type: 'post' | 'reel';
   mediaUrl: string;
-  mediaType: 'image' | 'video';
+  mediaType: 'image' | 'video' | 'ai_reel';
   caption: string;
+  aiReel?: AiReelPayload;
+  isAiCatalog?: boolean;
   trimStart?: number;
   trimEnd?: number;
+  soundTrack?: ReelSoundTrack;
   likes: Record<string, boolean>;
   baseLikesCount?: number;
   comments?: Record<string, PostComment>;
@@ -231,7 +276,7 @@ export interface ChatMessage {
     authorName: string;
     authorUsername: string;
     type: 'post' | 'reel' | 'live';
-    mediaType?: 'image' | 'video';
+    mediaType?: 'image' | 'video' | 'ai_reel';
     mediaUrl?: string;
     caption?: string;
   };
@@ -244,9 +289,23 @@ export interface ChatMessage {
   createdAt: number;
 }
 
+export interface ChatNote {
+  userId: string;
+  username: string;
+  fullName: string;
+  avatar: string;
+  verified?: boolean;
+  text: string;
+  soundTrack?: ReelSoundTrack;
+  likes?: Record<string, boolean>;
+  createdAt: number;
+  expiresAt: number;
+}
+
 export interface GroupMemberInfo {
   role: 'creator' | 'member';
   status: 'active' | 'requested';
+  addedBy?: string;
   joinedAt: number;
 }
 
@@ -256,6 +315,8 @@ export interface GroupChat {
   avatar: string;
   creatorId: string;
   members: Record<string, GroupMemberInfo>;
+  messages?: Record<string, ChatMessage>;
+  lastReadAt?: Record<string, number>;
   theme?: ChatThemeId;
   wallpapers?: Record<string, string>;
   createdAt: number;
@@ -420,6 +481,7 @@ export type NotificationType =
   | 'like'
   | 'live'
   | 'follow'
+  | 'follow_request'
   | 'call'
   | 'mention'
   | 'story_reaction'

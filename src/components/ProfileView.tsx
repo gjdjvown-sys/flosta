@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useBackHandler } from '../lib/backStack';
 import {
   getCloudinaryVideoPosterUrl,
@@ -18,6 +18,7 @@ import {
   set,
   update,
 } from '../lib/firebase';
+import { useAppPreferences } from '../lib/preferences';
 import { isSafeUploadFile, sanitizeMediaUrl } from '../lib/urlSafety';
 import { FlostaUser, PostItem, SavedSession } from '../types';
 import { encodeContactKey, normalizePhone } from './AuthScreen';
@@ -26,14 +27,26 @@ import {
   BookmarkIcon,
   CloseIcon,
   EyeIcon,
+  GlobeIcon,
   LiveRadioIcon,
+  LockIcon,
   MenuLinesIcon,
+  MoonIcon,
   MoreDotsIcon,
   SparkIcon,
+  SunIcon,
   VerifiedBadge,
   WalletIcon,
 } from './Icons';
 import { ReportTarget } from './ReportModal';
+import {
+  applyMentionReplacement,
+  extractMentionedUsers,
+  getActiveMentionQuery,
+  MentionAutocomplete,
+  RichMentionText,
+} from './RichMentionText';
+import { sendPushNotification } from '../services/notifications';
 
 interface ProfileViewProps {
   profileUser: FlostaUser;
@@ -43,6 +56,8 @@ interface ProfileViewProps {
   savedPosts: PostItem[];
   savedAccounts: SavedSession[];
   onToggleFollow: (targetId: string) => void;
+  onRespondFollowRequest?: (requesterId: string, accept: boolean) => Promise<void> | void;
+  onTogglePrivacy?: (nextPrivate: boolean) => Promise<void> | void;
   onToggleBlockUser: (targetUserId: string) => Promise<void> | void;
   onOpenReport: (target: ReportTarget) => void;
   onOpenChat: (userId: string) => void;
@@ -65,6 +80,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   savedPosts,
   savedAccounts,
   onToggleFollow,
+  onRespondFollowRequest,
+  onTogglePrivacy,
   onToggleBlockUser,
   onOpenReport,
   onOpenChat,
@@ -78,12 +95,20 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   onOpenPostDetail,
   onOpenProfile,
 }) => {
+  const { isDark, toggleTheme, lang, toggleLang, tr } = useAppPreferences();
   const isOwnProfile = profileUser.id === currentUser.id;
   const isFlostaAdmin = isOwnProfile && isPrimaryAdminUser(currentUser);
   const isIdentityLocked = Boolean(
     currentUser.verified || currentUser.identityLocked || currentUser.isOfficial
   );
   const isFollowing = Boolean(currentUser.followingIds?.[profileUser.id]);
+  const isFollowRequested = Boolean(profileUser.followRequestIds?.[currentUser.id]);
+  const isPrivateAccount = Boolean(profileUser.isPrivate);
+  const canViewContent =
+    isOwnProfile ||
+    !isPrivateAccount ||
+    isFollowing ||
+    Boolean(profileUser.followerIds?.[currentUser.id]);
   const isBlocked = Boolean(currentUser.blockedIds?.[profileUser.id]);
   const blockedUserIds = Object.keys(currentUser.blockedIds || {}).filter(
     (uid) => Boolean(currentUser.blockedIds?.[uid])
@@ -93,17 +118,30 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [menuOpen, setMenuOpen] = useState(false);
   const [otherOptionsOpen, setOtherOptionsOpen] = useState(false);
   const [blockedListOpen, setBlockedListOpen] = useState(false);
+  const [followRequestsOpen, setFollowRequestsOpen] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [followListKind, setFollowListKind] = useState<'followers' | 'following' | null>(null);
   const [followSearch, setFollowSearch] = useState('');
+  const [privacySaving, setPrivacySaving] = useState(false);
 
   useBackHandler(switcherOpen, () => setSwitcherOpen(false));
   useBackHandler(menuOpen, () => setMenuOpen(false));
   useBackHandler(editOpen, () => setEditOpen(false));
   useBackHandler(blockedListOpen, () => setBlockedListOpen(false));
+  useBackHandler(followRequestsOpen, () => setFollowRequestsOpen(false));
   useBackHandler(otherOptionsOpen, () => setOtherOptionsOpen(false));
   useBackHandler(Boolean(followListKind), () => setFollowListKind(null));
+
+  useEffect(() => {
+    const handleOpenRequests = () => {
+      if (isOwnProfile) {
+        setFollowRequestsOpen(true);
+      }
+    };
+    window.addEventListener('flosta:open-follow-requests', handleOpenRequests);
+    return () => window.removeEventListener('flosta:open-follow-requests', handleOpenRequests);
+  }, [isOwnProfile]);
 
   // Edit Profile form
   const [fullName, setFullName] = useState(currentUser.fullName);
@@ -112,9 +150,28 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [phone, setPhone] = useState(currentUser.phone || '');
   const [bio, setBio] = useState(currentUser.bio || '');
   const [avatar, setAvatar] = useState(currentUser.avatar);
+  const [editIsPrivate, setEditIsPrivate] = useState(Boolean(currentUser.isPrivate));
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [editError, setEditError] = useState('');
   const [saving, setSaving] = useState(false);
+
+  const allUsersList = useMemo(
+    () => Object.values(usersMap).filter((u) => !u.isBanned),
+    [usersMap]
+  );
+
+  const mentionableUsers = useMemo(
+    () =>
+      allUsersList.filter(
+        (u) =>
+          !u.isVirtualFan &&
+          !currentUser.blockedIds?.[u.id] &&
+          !u.blockedIds?.[currentUser.id]
+      ),
+    [allUsersList, currentUser.blockedIds, currentUser.id]
+  );
+
+  const activeBioMentionQuery = editOpen ? getActiveMentionQuery(bio) : null;
 
   const userPosts = posts.filter((p) => p.userId === profileUser.id && p.type === 'post');
   const userReels = posts.filter((p) => p.userId === profileUser.id && p.type === 'reel');
@@ -139,6 +196,18 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       .map((uid) => usersMap[uid])
       .filter((u): u is FlostaUser => Boolean(u) && !u.isBanned);
   }, [profileUser.followingIds, usersMap]);
+
+  const pendingFollowRequestUsers = useMemo(() => {
+    const ids = Object.keys(currentUser.followRequestIds || {}).filter(
+      (uid) => Boolean(currentUser.followRequestIds?.[uid])
+    );
+    return ids
+      .map((uid) => usersMap[uid])
+      .filter(
+        (u): u is FlostaUser =>
+          Boolean(u) && !u.isBanned && !currentUser.blockedIds?.[u.id]
+      );
+  }, [currentUser.followRequestIds, currentUser.blockedIds, usersMap]);
 
   const handleAvatarUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -267,10 +336,45 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       }
 
       await update(ref(db), updates);
+
+      if (editIsPrivate !== Boolean(currentUser.isPrivate)) {
+        if (onTogglePrivacy) {
+          await onTogglePrivacy(editIsPrivate);
+        } else {
+          await update(ref(db, `users/${currentUser.id}`), { isPrivate: editIsPrivate });
+        }
+      }
+
+      const prevMentionIds = new Set(
+        extractMentionedUsers(currentUser.bio || '', allUsersList).map((u) => u.id)
+      );
+      const newBioMentions = extractMentionedUsers(bio.trim(), allUsersList).filter(
+        (u) =>
+          u.id !== currentUser.id &&
+          !u.isOfficial &&
+          !u.isVirtualFan &&
+          !prevMentionIds.has(u.id)
+      );
+      for (const target of newBioMentions) {
+        sendPushNotification({
+          recipientId: target.id,
+          sender: {
+            id: currentUser.id,
+            fullName: effectiveFullName,
+            username: effectiveUsername,
+            avatar,
+          },
+          type: 'mention',
+          title: `أشار إليك ${effectiveFullName} (@${effectiveUsername})`,
+          body: 'ذكرك في سيرته الذاتية',
+          targetId: `bio:${currentUser.id}`,
+        }).catch(() => undefined);
+      }
+
       setEditOpen(false);
     } catch (err) {
       console.error(err);
-      setEditError('تعذر حفظ التعديلات الآن.');
+      setEditError(tr('تعذر حفظ التعديلات الآن.', 'Could not save changes right now.'));
     } finally {
       setSaving(false);
     }
@@ -283,8 +387,24 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     setPhone(currentUser.phone || '');
     setBio(currentUser.bio || '');
     setAvatar(currentUser.avatar);
+    setEditIsPrivate(Boolean(currentUser.isPrivate));
     setEditError('');
     setEditOpen(true);
+  };
+
+  const handleQuickTogglePrivacy = async () => {
+    if (privacySaving) return;
+    const nextPrivate = !currentUser.isPrivate;
+    setPrivacySaving(true);
+    try {
+      if (onTogglePrivacy) {
+        await onTogglePrivacy(nextPrivate);
+      } else {
+        await update(ref(db, `users/${currentUser.id}`), { isPrivate: nextPrivate });
+      }
+    } finally {
+      setPrivacySaving(false);
+    }
   };
 
   return (
@@ -296,48 +416,70 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             <button
               type="button"
               onClick={() => setSwitcherOpen(true)}
-              className="flex items-center gap-1.5 px-2 py-1 -mr-2 rounded-xl hover:bg-zinc-900 transition-colors cursor-pointer"
-              title="التبديل السريع بين الحسابات"
+              className="flex items-center gap-1.5 px-2 py-1 -ms-2 rounded-xl hover:bg-zinc-100 dark:hover:bg-zinc-900 transition-colors cursor-pointer"
+              title={tr('التبديل السريع بين الحسابات', 'Switch accounts')}
             >
+              {isPrivateAccount && (
+                <LockIcon className="w-4 h-4 text-zinc-700 dark:text-zinc-300 shrink-0" />
+              )}
               <UserNameBadge
                 name={`@${profileUser.username}`}
                 verified={profileUser.verified}
-                className="text-base sm:text-lg font-display font-bold text-white"
+                className="text-base sm:text-lg font-display font-bold text-zinc-900 dark:text-white"
               />
               <svg
                 viewBox="0 0 24 24"
                 fill="none"
                 stroke="currentColor"
                 strokeWidth="2.4"
-                className="w-4 h-4 text-zinc-300 shrink-0"
+                className="w-4 h-4 text-zinc-600 dark:text-zinc-300 shrink-0"
               >
                 <path strokeLinecap="round" strokeLinejoin="round" d="M6 9l6 6 6-6" />
               </svg>
             </button>
           ) : (
-            <UserNameBadge
-              name={`@${profileUser.username}`}
-              verified={profileUser.verified}
-              className="text-base sm:text-lg font-display font-bold text-white"
-            />
+            <div className="flex items-center gap-1.5 min-w-0">
+              {isPrivateAccount && (
+                <LockIcon className="w-4 h-4 text-zinc-700 dark:text-zinc-300 shrink-0" />
+              )}
+              <UserNameBadge
+                name={`@${profileUser.username}`}
+                verified={profileUser.verified}
+                className="text-base sm:text-lg font-display font-bold text-zinc-900 dark:text-white"
+              />
+            </div>
           )}
         </div>
 
         {isOwnProfile ? (
-          <button
-            type="button"
-            onClick={() => setMenuOpen(true)}
-            aria-label="القائمة"
-            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-white hover:bg-zinc-900 transition-colors"
-          >
-            <MenuLinesIcon className="w-6 h-6" />
-          </button>
+          <div className="flex items-center gap-1">
+            {pendingFollowRequestUsers.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setFollowRequestsOpen(true)}
+                className="px-2.5 py-1.5 rounded-xl bg-[#0095F6]/15 hover:bg-[#0095F6]/25 text-[11px] font-bold text-[#0095F6] transition-colors flex items-center gap-1.5"
+              >
+                <span>{tr('الطلبات', 'Requests')}</span>
+                <span className="px-1.5 py-0.5 rounded-full bg-[#0095F6] text-white text-[10px] font-mono-num">
+                  {pendingFollowRequestUsers.length}
+                </span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setMenuOpen(true)}
+              aria-label={tr('القائمة', 'Menu')}
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-zinc-900 dark:text-white hover:bg-zinc-100 dark:hover:bg-zinc-900 transition-colors"
+            >
+              <MenuLinesIcon className="w-6 h-6" />
+            </button>
+          </div>
         ) : (
           <button
             type="button"
             onClick={() => setOtherOptionsOpen(true)}
-            aria-label="خيارات الحساب"
-            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-zinc-300 hover:text-white hover:bg-zinc-900 transition-colors"
+            aria-label={tr('خيارات الحساب', 'Account options')}
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-zinc-600 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-white hover:bg-zinc-100 dark:hover:bg-zinc-900 transition-colors"
           >
             <MoreDotsIcon className="w-6 h-6" />
           </button>
@@ -350,53 +492,74 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
         <div className="flex-1 grid grid-cols-3 text-center gap-2">
           <div>
-            <p className="text-base sm:text-lg font-bold text-white font-mono-num">
-              {userPosts.length + userReels.length}
+            <p className="text-base sm:text-lg font-bold text-zinc-900 dark:text-white font-mono-num">
+              {canViewContent ? userPosts.length + userReels.length : 0}
             </p>
-            <p className="text-xs text-zinc-400">منشور</p>
+            <p className="text-xs text-zinc-500 dark:text-zinc-400">{tr('منشور', 'Posts')}</p>
           </div>
           <button
             type="button"
+            disabled={!canViewContent}
             onClick={() => {
+              if (!canViewContent) return;
               setFollowSearch('');
               setFollowListKind('followers');
             }}
-            className="rounded-xl py-1 hover:bg-zinc-900/70 transition-colors cursor-pointer"
+            className={`rounded-xl py-1 transition-colors ${
+              canViewContent ? 'hover:bg-zinc-100 dark:hover:bg-zinc-900/70 cursor-pointer' : 'cursor-default'
+            }`}
           >
-            <p className="text-base sm:text-lg font-bold text-white font-mono-num">
+            <p className="text-base sm:text-lg font-bold text-zinc-900 dark:text-white font-mono-num">
               {formatCompactNumber(
                 Math.max(profileUser.followersCount || 0, followerUsers.length)
               )}
             </p>
-            <p className="text-xs text-zinc-400">متابع</p>
+            <p className="text-xs text-zinc-500 dark:text-zinc-400">{tr('متابع', 'Followers')}</p>
           </button>
           <button
             type="button"
+            disabled={!canViewContent}
             onClick={() => {
+              if (!canViewContent) return;
               setFollowSearch('');
               setFollowListKind('following');
             }}
-            className="rounded-xl py-1 hover:bg-zinc-900/70 transition-colors cursor-pointer"
+            className={`rounded-xl py-1 transition-colors ${
+              canViewContent ? 'hover:bg-zinc-100 dark:hover:bg-zinc-900/70 cursor-pointer' : 'cursor-default'
+            }`}
           >
-            <p className="text-base sm:text-lg font-bold text-white font-mono-num">
+            <p className="text-base sm:text-lg font-bold text-zinc-900 dark:text-white font-mono-num">
               {followingUsers.length}
             </p>
-            <p className="text-xs text-zinc-400">يتابع</p>
+            <p className="text-xs text-zinc-500 dark:text-zinc-400">{tr('يتابع', 'Following')}</p>
           </button>
         </div>
       </div>
 
       {/* Bio */}
       <div className="space-y-1 mb-4">
-        <h2 className="text-sm font-bold text-white">{profileUser.fullName}</h2>
+        <div className="flex items-center gap-2">
+          <h2 className="text-sm font-bold text-zinc-900 dark:text-white">{profileUser.fullName}</h2>
+          {isOwnProfile && (
+            <span className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400 inline-flex items-center gap-1">
+              {isPrivateAccount && <LockIcon className="w-3 h-3" />}
+              <span>{isPrivateAccount ? tr('حساب خاص', 'Private') : tr('حساب عام', 'Public')}</span>
+            </span>
+          )}
+        </div>
         {profileUser.bio && (
-          <p className="text-xs sm:text-sm text-zinc-300 leading-relaxed whitespace-pre-line">
-            {profileUser.bio}
+          <p className="text-xs sm:text-sm text-zinc-700 dark:text-zinc-300 leading-relaxed whitespace-pre-line emoji-native">
+            <RichMentionText
+              text={profileUser.bio}
+              users={allUsersList}
+              onMentionClick={onOpenProfile}
+            />
           </p>
         )}
         {isOwnProfile && profileUser.inviteCode && (
-          <p className="text-xs text-zinc-400 pt-1">
-            كود الدعوة الخاص بك: <span className="font-mono-num text-sky-400">{profileUser.inviteCode}</span>
+          <p className="text-xs text-zinc-500 dark:text-zinc-400 pt-1">
+            {tr('كود الدعوة الخاص بك:', 'Your invite code:')}{' '}
+            <span className="font-mono-num text-sky-600 dark:text-sky-400">{profileUser.inviteCode}</span>
           </p>
         )}
       </div>
@@ -409,27 +572,29 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               <button
                 type="button"
                 onClick={openEditModal}
-                className="flex-1 h-10 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs font-semibold text-white transition-colors"
+                className="flex-1 h-10 rounded-xl bg-zinc-100 dark:bg-zinc-900 hover:bg-zinc-200 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-zinc-800 text-xs font-semibold text-zinc-900 dark:text-white transition-colors"
               >
-                تعديل الملف الشخصي
+                {tr('تعديل الملف الشخصي', 'Edit Profile')}
               </button>
               <button
                 type="button"
                 onClick={onOpenWallet}
-                className="flex-1 h-10 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs font-semibold text-white transition-colors"
+                className="flex-1 h-10 rounded-xl bg-zinc-100 dark:bg-zinc-900 hover:bg-zinc-200 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-zinc-800 text-xs font-semibold text-zinc-900 dark:text-white transition-colors"
               >
-                محفظة فلوستا
+                {tr('محفظة فلوستا', 'Flosta Wallet')}
               </button>
             </>
           ) : isBlocked ? (
-            <div className="w-full p-3 rounded-2xl bg-zinc-950 border border-zinc-800 flex items-center justify-between gap-3">
-              <p className="text-xs text-zinc-400">لقد قمت بحظر هذا الحساب</p>
+            <div className="w-full p-3 rounded-2xl bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-3">
+              <p className="text-xs text-zinc-600 dark:text-zinc-400">
+                {tr('لقد قمت بحظر هذا الحساب', 'You blocked this account')}
+              </p>
               <button
                 type="button"
                 onClick={() => onToggleBlockUser(profileUser.id)}
-                className="px-4 h-9 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs font-semibold text-emerald-400 transition-colors shrink-0"
+                className="px-4 h-9 rounded-xl bg-zinc-200 dark:bg-zinc-900 hover:bg-zinc-300 dark:hover:bg-zinc-800 border border-zinc-300 dark:border-zinc-700 text-xs font-semibold text-emerald-600 dark:text-emerald-400 transition-colors shrink-0"
               >
-                إلغاء الحظر
+                {tr('إلغاء الحظر', 'Unblock')}
               </button>
             </div>
           ) : (
@@ -438,25 +603,65 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 type="button"
                 onClick={() => onToggleFollow(profileUser.id)}
                 className={`flex-1 h-10 rounded-xl text-xs font-semibold transition-colors ${
-                  isFollowing
-                    ? 'bg-zinc-900 border border-zinc-800 text-white hover:bg-zinc-800'
+                  isFollowing || isFollowRequested
+                    ? 'bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-white hover:bg-zinc-200 dark:hover:bg-zinc-800'
                     : 'bg-[#0095F6] hover:bg-[#1877F2] text-white'
                 }`}
               >
-                {isFollowing ? 'تتابعه' : 'متابعة'}
+                {isFollowing
+                  ? tr('تتابعه', 'Following')
+                  : isFollowRequested
+                  ? tr('تم إرسال الطلب', 'Requested')
+                  : tr('متابعة', 'Follow')}
               </button>
               {!profileUser.isVirtualFan && (
                 <button
                   type="button"
                   onClick={() => onOpenChat(profileUser.id)}
-                  className="flex-1 h-10 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs font-semibold text-white transition-colors"
+                  className="flex-1 h-10 rounded-xl bg-zinc-100 dark:bg-zinc-900 hover:bg-zinc-200 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-zinc-800 text-xs font-semibold text-zinc-900 dark:text-white transition-colors"
                 >
-                  مراسلة
+                  {tr('مراسلة', 'Message')}
                 </button>
               )}
             </>
           )}
         </div>
+
+        {/* Pending Follow Requests Banner on Own Profile */}
+        {isOwnProfile && pendingFollowRequestUsers.length > 0 && (
+          <button
+            type="button"
+            onClick={() => setFollowRequestsOpen(true)}
+            className="w-full p-3 rounded-2xl bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-900/70 flex items-center justify-between gap-3 transition-colors"
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
+              <Avatar
+                src={pendingFollowRequestUsers[0]?.avatar}
+                name={pendingFollowRequestUsers[0]?.fullName || 'User'}
+                size="sm"
+              />
+              <div className="text-start min-w-0">
+                <p className="text-xs font-bold text-zinc-900 dark:text-white truncate">
+                  {tr('طلبات المتابعة المعلّقة', 'Pending Follow Requests')}
+                </p>
+                <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
+                  {pendingFollowRequestUsers.length === 1
+                    ? tr(
+                        `طلب متابعة من ${pendingFollowRequestUsers[0].fullName}`,
+                        `Follow request from ${pendingFollowRequestUsers[0].fullName}`
+                      )
+                    : tr(
+                        `${pendingFollowRequestUsers[0].fullName} و${pendingFollowRequestUsers.length - 1} آخرين`,
+                        `${pendingFollowRequestUsers[0].fullName} and ${pendingFollowRequestUsers.length - 1} others`
+                      )}
+                </p>
+              </div>
+            </div>
+            <span className="px-3 py-1 rounded-xl bg-[#0095F6] text-white text-xs font-bold shrink-0">
+              {tr('مراجعة', 'Review')}
+            </span>
+          </button>
+        )}
 
         {/* Exclusive Admin Room Button for @flosta ONLY */}
         {isFlostaAdmin && onOpenAdminRoom && (
@@ -466,140 +671,182 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             className="w-full h-11 rounded-xl bg-gradient-to-l from-[#0095F6] to-sky-600 hover:from-[#1877F2] hover:to-sky-500 text-white text-xs font-bold flex items-center justify-center gap-2 shadow-lg transition-all"
           >
             <VerifiedBadge className="w-4 h-4" />
-            <span>غرفة الإدارة الخاصة</span>
+            <span>{tr('غرفة الإدارة الخاصة', 'Admin Console')}</span>
           </button>
         )}
       </div>
 
-      {/* Profile Tabs */}
-      <div className="grid grid-cols-3 border-t border-zinc-900 mb-1">
-        <button
-          type="button"
-          onClick={() => setTab('posts')}
-          className={`py-3 text-xs font-semibold border-t-2 transition-colors ${
-            tab === 'posts' ? 'border-white text-white' : 'border-transparent text-zinc-500'
-          }`}
-        >
-          المنشورات
-        </button>
-        <button
-          type="button"
-          onClick={() => setTab('reels')}
-          className={`py-3 text-xs font-semibold border-t-2 transition-colors ${
-            tab === 'reels' ? 'border-white text-white' : 'border-transparent text-zinc-500'
-          }`}
-        >
-          الريلز
-        </button>
-        {isOwnProfile && (
-          <button
-            type="button"
-            onClick={() => setTab('saved')}
-            className={`py-3 text-xs font-semibold border-t-2 transition-colors ${
-              tab === 'saved' ? 'border-white text-white' : 'border-transparent text-zinc-500'
-            }`}
-          >
-            المحفوظات
-          </button>
-        )}
-      </div>
-
-      {/* Grid */}
-      {displayedItems.length === 0 ? (
-        <div className="py-16 text-center text-zinc-500 text-xs">
-          {tab === 'saved'
-            ? 'لا توجد عناصر محفوظة بعد'
-            : tab === 'reels'
-            ? 'لا توجد مقاطع ريلز منشورة'
-            : 'لا توجد منشورات بعد'}
+      {!canViewContent ? (
+        <div className="border-t border-zinc-200 dark:border-zinc-900 py-14 px-4 text-center space-y-3">
+          <div className="w-16 h-16 mx-auto rounded-full border-2 border-zinc-800 dark:border-zinc-200 flex items-center justify-center text-zinc-900 dark:text-white">
+            <LockIcon className="w-7 h-7" />
+          </div>
+          <h3 className="text-sm font-display font-bold text-zinc-900 dark:text-white">
+            {tr('هذا الحساب خاص', 'This account is private')}
+          </h3>
+          <p className="text-xs text-zinc-500 dark:text-zinc-400 max-w-xs mx-auto leading-relaxed">
+            {tr(
+              'تابع هذا الحساب لمشاهدة صوره ومقاطع الريلز الخاصة به.',
+              'Follow this account to see their photos and reels.'
+            )}
+          </p>
         </div>
       ) : (
-        <div className={`grid grid-cols-3 ${tab === 'reels' ? 'gap-1.5' : 'gap-1'}`}>
-          {displayedItems.map((item) => {
-            const itemViewsCount = Math.max(
-              item.viewsCount || 0,
-              Object.keys(item.viewedBy || {}).length
-            );
-            const isReelCard = tab === 'reels' || item.type === 'reel';
-            const showViewOverlay = item.mediaType === 'video' || item.type === 'reel';
-            return (
+        <>
+          {/* Profile Tabs */}
+          <div className={`grid ${isOwnProfile ? 'grid-cols-3' : 'grid-cols-2'} border-t border-zinc-200 dark:border-zinc-900 mb-1`}>
+            <button
+              type="button"
+              onClick={() => setTab('posts')}
+              className={`py-3 text-xs font-semibold border-t-2 transition-colors ${
+                tab === 'posts'
+                  ? 'border-zinc-900 dark:border-white text-zinc-900 dark:text-white'
+                  : 'border-transparent text-zinc-500'
+              }`}
+            >
+              {tr('المنشورات', 'Posts')}
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('reels')}
+              className={`py-3 text-xs font-semibold border-t-2 transition-colors ${
+                tab === 'reels'
+                  ? 'border-zinc-900 dark:border-white text-zinc-900 dark:text-white'
+                  : 'border-transparent text-zinc-500'
+              }`}
+            >
+              {tr('الريلز', 'Reels')}
+            </button>
+            {isOwnProfile && (
               <button
-                key={item.id}
                 type="button"
-                onClick={() => onOpenPostDetail(item)}
-                className={
-                  tab === 'reels'
-                    ? 'bg-zinc-950 border border-zinc-900 rounded-lg overflow-hidden flex flex-col group'
-                    : 'aspect-square bg-zinc-950 overflow-hidden relative group'
-                }
+                onClick={() => setTab('saved')}
+                className={`py-3 text-xs font-semibold border-t-2 transition-colors ${
+                  tab === 'saved'
+                    ? 'border-zinc-900 dark:border-white text-zinc-900 dark:text-white'
+                    : 'border-transparent text-zinc-500'
+                }`}
               >
-                <div
-                  className={
-                    tab === 'reels'
-                      ? 'relative w-full aspect-[9/14] bg-zinc-950 overflow-hidden'
-                      : 'relative w-full h-full overflow-hidden'
-                  }
-                >
-                  {item.mediaType === 'video' ? (
-                    <>
-                      <video
-                        src={sanitizeMediaUrl(optimizeCloudinaryVideoUrl(item.mediaUrl))}
-                        poster={sanitizeMediaUrl(getCloudinaryVideoPosterUrl(item.mediaUrl)) || undefined}
-                        preload="metadata"
-                        muted
-                        playsInline
-                        className="w-full h-full object-cover"
-                      />
-                      <span className="absolute top-2 left-2 w-6 h-6 rounded-full bg-black/60 backdrop-blur-sm border border-white/20 flex items-center justify-center text-white">
-                        <svg viewBox="0 0 24 24" fill="currentColor" className="w-3 h-3">
-                          <path d="M8 5v14l11-7z" />
-                        </svg>
-                      </span>
-                    </>
-                  ) : (
-                    <img
-                      src={sanitizeMediaUrl(item.mediaUrl)}
-                      alt={item.caption}
-                      referrerPolicy="no-referrer"
-                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
-                    />
-                  )}
-
-                  {tab !== 'reels' && showViewOverlay && (
-                    <div className="absolute inset-x-0 bottom-0 px-2 py-1.5 bg-gradient-to-t from-black/85 via-black/45 to-transparent flex items-center gap-1 text-[11px] font-bold text-white">
-                      <EyeIcon className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-                      <span className="font-mono-num">{formatCompactNumber(itemViewsCount)}</span>
-                      <span className="text-[10px] font-medium text-zinc-200">مشاهدة</span>
-                    </div>
-                  )}
-                </div>
-
-                {tab === 'reels' && isReelCard && (
-                  <div className="w-full px-1.5 py-1.5 bg-zinc-950 border-t border-zinc-900 flex items-center justify-center gap-1 text-[11px]">
-                    <EyeIcon className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-                    <span className="font-mono-num font-bold text-white">
-                      {formatCompactNumber(itemViewsCount)}
-                    </span>
-                    <span className="text-zinc-400 font-medium">مشاهدة</span>
-                  </div>
-                )}
+                {tr('المحفوظات', 'Saved')}
               </button>
-            );
-          })}
-        </div>
+            )}
+          </div>
+
+          {/* Grid */}
+          {displayedItems.length === 0 ? (
+            <div className="py-16 text-center text-zinc-500 text-xs">
+              {tab === 'saved'
+                ? tr('لا توجد عناصر محفوظة بعد', 'No saved items yet')
+                : tab === 'reels'
+                ? tr('لا توجد مقاطع ريلز منشورة', 'No reels published yet')
+                : tr('لا توجد منشورات بعد', 'No posts yet')}
+            </div>
+          ) : (
+            <div className={`grid grid-cols-3 ${tab === 'reels' ? 'gap-1.5' : 'gap-1'}`}>
+              {displayedItems.map((item) => {
+                const itemViewsCount = Math.max(
+                  item.viewsCount || 0,
+                  Object.keys(item.viewedBy || {}).length
+                );
+                const isReelCard = tab === 'reels' || item.type === 'reel';
+                const showViewOverlay = item.mediaType === 'video' || item.type === 'reel';
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => onOpenPostDetail(item)}
+                    className={
+                      tab === 'reels'
+                        ? 'bg-zinc-100 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-900 rounded-lg overflow-hidden flex flex-col group'
+                        : 'aspect-square bg-zinc-100 dark:bg-zinc-950 overflow-hidden relative group'
+                    }
+                  >
+                    <div
+                      className={
+                        tab === 'reels'
+                          ? 'relative w-full aspect-[9/14] bg-zinc-100 dark:bg-zinc-950 overflow-hidden'
+                          : 'relative w-full h-full overflow-hidden'
+                      }
+                    >
+                      {item.mediaType === 'ai_reel' && item.aiReel ? (
+                        <div
+                          className="w-full h-full p-2.5 flex flex-col justify-between text-white text-start relative overflow-hidden"
+                          style={{ background: item.aiReel.gradient }}
+                        >
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="px-1.5 py-0.5 rounded bg-black/35 text-[9px] font-bold">
+                              AI
+                            </span>
+                            <span className="text-base leading-none">{item.aiReel.emoji}</span>
+                          </div>
+                          <p className="text-[10px] sm:text-[11px] font-bold leading-snug line-clamp-3 drop-shadow">
+                            {item.aiReel.punchline || item.aiReel.lineA}
+                          </p>
+                        </div>
+                      ) : item.mediaType === 'video' ? (
+                        <>
+                          <video
+                            src={sanitizeMediaUrl(optimizeCloudinaryVideoUrl(item.mediaUrl))}
+                            poster={sanitizeMediaUrl(getCloudinaryVideoPosterUrl(item.mediaUrl)) || undefined}
+                            preload="metadata"
+                            muted
+                            playsInline
+                            className="w-full h-full object-cover"
+                          />
+                          <span className="absolute top-2 left-2 w-6 h-6 rounded-full bg-black/60 backdrop-blur-sm border border-white/20 flex items-center justify-center text-white">
+                            <svg viewBox="0 0 24 24" fill="currentColor" className="w-3 h-3">
+                              <path d="M8 5v14l11-7z" />
+                            </svg>
+                          </span>
+                        </>
+                      ) : (
+                        <img
+                          src={sanitizeMediaUrl(item.mediaUrl)}
+                          alt={item.caption}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
+                        />
+                      )}
+
+                      {tab !== 'reels' && showViewOverlay && (
+                        <div className="absolute inset-x-0 bottom-0 px-2 py-1.5 bg-gradient-to-t from-black/85 via-black/45 to-transparent flex items-center gap-1 text-[11px] font-bold text-white">
+                          <EyeIcon className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                          <span className="font-mono-num">{formatCompactNumber(itemViewsCount)}</span>
+                          <span className="text-[10px] font-medium text-zinc-200">{tr('مشاهدة', 'views')}</span>
+                        </div>
+                      )}
+                    </div>
+
+                    {tab === 'reels' && isReelCard && (
+                      <div className="w-full px-1.5 py-1.5 bg-zinc-100 dark:bg-zinc-950 border-t border-zinc-200 dark:border-zinc-900 flex items-center justify-center gap-1 text-[11px]">
+                        <EyeIcon className="w-3.5 h-3.5 text-sky-500 dark:text-sky-400 shrink-0" />
+                        <span className="font-mono-num font-bold text-zinc-900 dark:text-white">
+                          {formatCompactNumber(itemViewsCount)}
+                        </span>
+                        <span className="text-zinc-500 dark:text-zinc-400 font-medium">
+                          {tr('مشاهدة', 'views')}
+                        </span>
+                      </div>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </>
       )}
 
       {/* 3-Lines Hamburger Menu Drawer */}
       {menuOpen && (
         <div
-          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center"
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center"
           onClick={() => setMenuOpen(false)}
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full sm:max-w-sm bg-zinc-950 border-t sm:border border-zinc-800 rounded-t-3xl sm:rounded-2xl p-4 space-y-1.5"
+            className="w-full sm:max-w-sm max-h-[86vh] overflow-y-auto bg-white dark:bg-zinc-950 border-t sm:border border-zinc-200 dark:border-zinc-800 rounded-t-3xl sm:rounded-2xl p-4 space-y-1.5 shadow-2xl"
           >
-            <div className="w-10 h-1 bg-zinc-700 rounded-full mx-auto mb-3 sm:hidden" />
+            <div className="w-10 h-1 bg-zinc-300 dark:bg-zinc-700 rounded-full mx-auto mb-3 sm:hidden" />
 
             {isFlostaAdmin && onOpenAdminRoom && (
               <button
@@ -608,12 +855,87 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   setMenuOpen(false);
                   onOpenAdminRoom();
                 }}
-                className="w-full flex items-center justify-between px-4 py-3.5 rounded-xl bg-sky-500/10 hover:bg-sky-500/20 text-sm font-bold text-sky-300 transition-colors"
+                className="w-full flex items-center justify-between px-4 py-3.5 rounded-xl bg-sky-500/10 hover:bg-sky-500/20 text-sm font-bold text-sky-600 dark:text-sky-300 transition-colors"
               >
-                <span>غرفة الإدارة الخاصة</span>
+                <span>{tr('غرفة الإدارة الخاصة', 'Admin Console')}</span>
                 <VerifiedBadge className="w-5 h-5" />
               </button>
             )}
+
+            {/* Account Privacy Quick Toggle */}
+            <button
+              type="button"
+              disabled={privacySaving}
+              onClick={handleQuickTogglePrivacy}
+              className="w-full flex items-center justify-between px-4 py-3.5 rounded-xl hover:bg-zinc-100 dark:hover:bg-zinc-900 text-sm font-medium text-zinc-900 dark:text-white transition-colors"
+            >
+              <span className="flex items-center gap-2.5">
+                <LockIcon className="w-5 h-5 text-zinc-500 dark:text-zinc-400" />
+                <span>{tr('خصوصية الحساب', 'Account Privacy')}</span>
+              </span>
+              <span
+                className={`text-xs font-bold ${
+                  currentUser.isPrivate ? 'text-[#0095F6]' : 'text-zinc-500 dark:text-zinc-400'
+                }`}
+              >
+                {currentUser.isPrivate ? tr('خاص', 'Private') : tr('عام', 'Public')}
+              </span>
+            </button>
+
+            {/* Follow Requests Drawer Trigger */}
+            <button
+              type="button"
+              onClick={() => {
+                setMenuOpen(false);
+                setFollowRequestsOpen(true);
+              }}
+              className="w-full flex items-center justify-between px-4 py-3.5 rounded-xl hover:bg-zinc-100 dark:hover:bg-zinc-900 text-sm font-medium text-zinc-900 dark:text-white transition-colors"
+            >
+              <span>{tr('طلبات المتابعة', 'Follow Requests')}</span>
+              <span
+                className={`text-xs font-mono-num font-bold ${
+                  pendingFollowRequestUsers.length > 0
+                    ? 'px-2 py-0.5 rounded-full bg-[#0095F6] text-white'
+                    : 'text-zinc-500 dark:text-zinc-400'
+                }`}
+              >
+                {pendingFollowRequestUsers.length}
+              </span>
+            </button>
+
+            {/* Theme Quick Toggle */}
+            <button
+              type="button"
+              onClick={toggleTheme}
+              className="w-full flex items-center justify-between px-4 py-3.5 rounded-xl hover:bg-zinc-100 dark:hover:bg-zinc-900 text-sm font-medium text-zinc-900 dark:text-white transition-colors"
+            >
+              <span className="flex items-center gap-2.5">
+                {isDark ? (
+                  <SunIcon className="w-5 h-5 text-amber-400" />
+                ) : (
+                  <MoonIcon className="w-5 h-5 text-sky-500" />
+                )}
+                <span>{tr('المظهر', 'Appearance')}</span>
+              </span>
+              <span className="text-xs font-semibold text-zinc-500 dark:text-zinc-400">
+                {isDark ? tr('داكن', 'Dark') : tr('فاتح', 'Light')}
+              </span>
+            </button>
+
+            {/* Language Quick Toggle */}
+            <button
+              type="button"
+              onClick={toggleLang}
+              className="w-full flex items-center justify-between px-4 py-3.5 rounded-xl hover:bg-zinc-100 dark:hover:bg-zinc-900 text-sm font-medium text-zinc-900 dark:text-white transition-colors"
+            >
+              <span className="flex items-center gap-2.5">
+                <GlobeIcon className="w-5 h-5 text-[#0095F6]" />
+                <span>{tr('اللغة', 'Language')}</span>
+              </span>
+              <span className="text-xs font-semibold text-[#0095F6]">
+                {lang === 'ar' ? 'العربية' : 'English'}
+              </span>
+            </button>
 
             <button
               type="button"
@@ -621,10 +943,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 setMenuOpen(false);
                 setSwitcherOpen(true);
               }}
-              className="w-full flex items-center justify-between px-4 py-3.5 rounded-xl hover:bg-zinc-900 text-sm font-medium text-white transition-colors"
+              className="w-full flex items-center justify-between px-4 py-3.5 rounded-xl hover:bg-zinc-100 dark:hover:bg-zinc-900 text-sm font-medium text-zinc-900 dark:text-white transition-colors"
             >
-              <span>تبديل الحسابات</span>
-              <span className="text-xs text-zinc-400 font-mono-num">{savedAccounts.length}</span>
+              <span>{tr('تبديل الحسابات', 'Switch Accounts')}</span>
+              <span className="text-xs text-zinc-500 dark:text-zinc-400 font-mono-num">{savedAccounts.length}</span>
             </button>
 
             <button
@@ -633,10 +955,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 setMenuOpen(false);
                 onOpenWallet();
               }}
-              className="w-full flex items-center justify-between px-4 py-3.5 rounded-xl hover:bg-zinc-900 text-sm font-medium text-white transition-colors"
+              className="w-full flex items-center justify-between px-4 py-3.5 rounded-xl hover:bg-zinc-100 dark:hover:bg-zinc-900 text-sm font-medium text-zinc-900 dark:text-white transition-colors"
             >
-              <span>المحفظة والأرباح</span>
-              <WalletIcon className="w-5 h-5 text-zinc-400" />
+              <span>{tr('المحفظة والأرباح', 'Wallet & Earnings')}</span>
+              <WalletIcon className="w-5 h-5 text-zinc-500 dark:text-zinc-400" />
             </button>
 
             {onOpenSupport && (
@@ -646,10 +968,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   setMenuOpen(false);
                   onOpenSupport();
                 }}
-                className="w-full flex items-center justify-between px-4 py-3.5 rounded-xl hover:bg-zinc-900 text-sm font-medium text-white transition-colors"
+                className="w-full flex items-center justify-between px-4 py-3.5 rounded-xl hover:bg-zinc-100 dark:hover:bg-zinc-900 text-sm font-medium text-zinc-900 dark:text-white transition-colors"
               >
-                <span>فريق الدعم الفني الذكي</span>
-                <SparkIcon className="w-5 h-5 text-sky-400" />
+                <span>{tr('فريق الدعم الفني الذكي', 'AI Support Team')}</span>
+                <SparkIcon className="w-5 h-5 text-sky-500 dark:text-sky-400" />
               </button>
             )}
 
@@ -659,10 +981,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 setMenuOpen(false);
                 onStartLive();
               }}
-              className="w-full flex items-center justify-between px-4 py-3.5 rounded-xl hover:bg-zinc-900 text-sm font-medium text-white transition-colors"
+              className="w-full flex items-center justify-between px-4 py-3.5 rounded-xl hover:bg-zinc-100 dark:hover:bg-zinc-900 text-sm font-medium text-zinc-900 dark:text-white transition-colors"
             >
-              <span>بدء بث مباشر</span>
-              <LiveRadioIcon className="w-5 h-5 text-rose-400" />
+              <span>{tr('بدء بث مباشر', 'Go Live')}</span>
+              <LiveRadioIcon className="w-5 h-5 text-rose-500 dark:text-rose-400" />
             </button>
 
             <button
@@ -671,10 +993,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 setMenuOpen(false);
                 setTab('saved');
               }}
-              className="w-full flex items-center justify-between px-4 py-3.5 rounded-xl hover:bg-zinc-900 text-sm font-medium text-white transition-colors"
+              className="w-full flex items-center justify-between px-4 py-3.5 rounded-xl hover:bg-zinc-100 dark:hover:bg-zinc-900 text-sm font-medium text-zinc-900 dark:text-white transition-colors"
             >
-              <span>العناصر المحفوظة</span>
-              <BookmarkIcon className="w-5 h-5 text-zinc-400" />
+              <span>{tr('العناصر المحفوظة', 'Saved Items')}</span>
+              <BookmarkIcon className="w-5 h-5 text-zinc-500 dark:text-zinc-400" />
             </button>
 
             <button
@@ -683,10 +1005,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 setMenuOpen(false);
                 openEditModal();
               }}
-              className="w-full flex items-center justify-between px-4 py-3.5 rounded-xl hover:bg-zinc-900 text-sm font-medium text-white transition-colors"
+              className="w-full flex items-center justify-between px-4 py-3.5 rounded-xl hover:bg-zinc-100 dark:hover:bg-zinc-900 text-sm font-medium text-zinc-900 dark:text-white transition-colors"
             >
-              <span>تعديل الحساب</span>
-              <span className="text-xs text-zinc-400" dir="ltr">@{currentUser.username}</span>
+              <span>{tr('تعديل الحساب', 'Edit Account')}</span>
+              <span className="text-xs text-zinc-500 dark:text-zinc-400" dir="ltr">@{currentUser.username}</span>
             </button>
 
             <button
@@ -695,23 +1017,102 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 setMenuOpen(false);
                 setBlockedListOpen(true);
               }}
-              className="w-full flex items-center justify-between px-4 py-3.5 rounded-xl hover:bg-zinc-900 text-sm font-medium text-white transition-colors"
+              className="w-full flex items-center justify-between px-4 py-3.5 rounded-xl hover:bg-zinc-100 dark:hover:bg-zinc-900 text-sm font-medium text-zinc-900 dark:text-white transition-colors"
             >
-              <span>الحسابات المحظورة</span>
-              <span className="text-xs text-zinc-400 font-mono-num">{blockedUserIds.length}</span>
+              <span>{tr('الحسابات المحظورة', 'Blocked Accounts')}</span>
+              <span className="text-xs text-zinc-500 dark:text-zinc-400 font-mono-num">{blockedUserIds.length}</span>
             </button>
 
-            <div className="pt-2 border-t border-zinc-900">
+            <div className="pt-2 border-t border-zinc-200 dark:border-zinc-900">
               <button
                 type="button"
                 onClick={() => {
                   setMenuOpen(false);
                   onLogout();
                 }}
-                className="w-full px-4 py-3.5 rounded-xl hover:bg-rose-500/10 text-right text-sm font-semibold text-rose-400 transition-colors"
+                className="w-full px-4 py-3.5 rounded-xl hover:bg-rose-500/10 text-start text-sm font-semibold text-rose-500 dark:text-rose-400 transition-colors"
               >
-                تسجيل الخروج
+                {tr('تسجيل الخروج', 'Log Out')}
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Follow Requests Inbox Sheet */}
+      {followRequestsOpen && isOwnProfile && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center"
+          onClick={() => setFollowRequestsOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-md max-h-[78vh] bg-white dark:bg-zinc-950 border-t sm:border border-zinc-200 dark:border-zinc-800 rounded-t-3xl sm:rounded-2xl p-4 flex flex-col gap-3 shadow-2xl"
+          >
+            <div className="flex items-center justify-between pb-2 border-b border-zinc-200 dark:border-zinc-900">
+              <h3 className="text-sm font-display font-bold text-zinc-900 dark:text-white">
+                {tr('طلبات المتابعة', 'Follow Requests')} ({pendingFollowRequestUsers.length})
+              </h3>
+              <button
+                type="button"
+                onClick={() => setFollowRequestsOpen(false)}
+                className="text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white"
+              >
+                <CloseIcon className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto space-y-2">
+              {pendingFollowRequestUsers.length === 0 ? (
+                <p className="text-center text-xs text-zinc-500 py-10">
+                  {tr('لا توجد طلبات متابعة معلّقة حالياً', 'No pending follow requests')}
+                </p>
+              ) : (
+                pendingFollowRequestUsers.map((reqUser) => (
+                  <div
+                    key={reqUser.id}
+                    className="flex items-center justify-between gap-2.5 p-2.5 rounded-xl bg-zinc-50 dark:bg-zinc-900/70 border border-zinc-200 dark:border-zinc-800"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFollowRequestsOpen(false);
+                        onOpenProfile(reqUser.id);
+                      }}
+                      className="flex items-center gap-2.5 min-w-0 flex-1 text-start"
+                    >
+                      <Avatar src={reqUser.avatar} name={reqUser.fullName} size="sm" />
+                      <div className="min-w-0">
+                        <UserNameBadge
+                          name={reqUser.fullName}
+                          verified={reqUser.verified}
+                          className="text-xs font-bold text-zinc-900 dark:text-white"
+                        />
+                        <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate" dir="ltr">
+                          @{reqUser.username}
+                        </p>
+                      </div>
+                    </button>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => onRespondFollowRequest?.(reqUser.id, true)}
+                        className="px-3 py-1.5 rounded-xl bg-[#0095F6] hover:bg-[#1877F2] text-white text-xs font-semibold transition-colors"
+                      >
+                        {tr('قبول', 'Confirm')}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onRespondFollowRequest?.(reqUser.id, false)}
+                        className="px-3 py-1.5 rounded-xl bg-zinc-200 dark:bg-zinc-800 hover:bg-zinc-300 dark:hover:bg-zinc-700 text-zinc-800 dark:text-zinc-200 text-xs font-semibold transition-colors"
+                      >
+                        {tr('حذف', 'Delete')}
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
             </div>
           </div>
         </div>
@@ -719,17 +1120,19 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
       {/* Edit Profile Modal */}
       {editOpen && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4">
-          <div className="w-full max-w-md bg-zinc-950 border border-zinc-800 rounded-2xl overflow-hidden">
-            <div className="px-4 py-3.5 border-b border-zinc-800 flex items-center justify-between">
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded-2xl overflow-hidden shadow-2xl">
+            <div className="px-4 py-3.5 border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-between">
               <button
                 type="button"
                 onClick={() => setEditOpen(false)}
-                className="min-h-[36px] min-w-[36px] flex items-center justify-center text-zinc-400 hover:text-white"
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white"
               >
                 <CloseIcon className="w-5 h-5" />
               </button>
-              <h3 className="text-sm font-display font-bold text-white">تعديل الملف الشخصي</h3>
+              <h3 className="text-sm font-display font-bold text-zinc-900 dark:text-white">
+                {tr('تعديل الملف الشخصي', 'Edit Profile')}
+              </h3>
               <span className="w-9" />
             </div>
 
@@ -737,7 +1140,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               <div className="flex flex-col items-center gap-2.5">
                 <Avatar src={avatar} name={fullName} size="xl" />
                 <label className="text-xs font-semibold text-[#0095F6] cursor-pointer hover:underline">
-                  {uploadingAvatar ? 'جاري رفع الصورة السحابية...' : 'تغيير الصورة الشخصية'}
+                  {uploadingAvatar
+                    ? tr('جاري رفع الصورة السحابية...', 'Uploading avatar...')
+                    : tr('تغيير الصورة الشخصية', 'Change Profile Photo')}
                   <input
                     type="file"
                     accept="image/jpeg,image/png,image/webp,image/gif"
@@ -749,16 +1154,23 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               </div>
 
               {isIdentityLocked && (
-                <div className="p-2.5 rounded-xl bg-sky-500/10 border border-sky-500/30 text-[11px] text-sky-300 leading-relaxed">
-                  تم قفل تعديل الاسم الكامل واسم المستخدم بعد التوثيق لحماية هويتك ومنع انتحال الشخصيات.
+                <div className="p-2.5 rounded-xl bg-sky-500/10 border border-sky-500/30 text-[11px] text-sky-600 dark:text-sky-300 leading-relaxed">
+                  {tr(
+                    'تم قفل تعديل الاسم الكامل واسم المستخدم بعد التوثيق لحماية هويتك ومنع انتحال الشخصيات.',
+                    'Full name and username are locked after verification to protect your identity.'
+                  )}
                 </div>
               )}
 
               <div>
                 <div className="flex items-center justify-between mb-1.5">
-                  <label className="block text-xs text-zinc-400">الاسم الكامل</label>
+                  <label className="block text-xs text-zinc-500 dark:text-zinc-400">
+                    {tr('الاسم الكامل', 'Full Name')}
+                  </label>
                   {isIdentityLocked && (
-                    <span className="text-[11px] text-sky-400 font-semibold">مقفل بالتوثيق</span>
+                    <span className="text-[11px] text-sky-500 dark:text-sky-400 font-semibold">
+                      {tr('مقفل بالتوثيق', 'Verified Lock')}
+                    </span>
                   )}
                 </div>
                 <input
@@ -769,7 +1181,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                     if (!isIdentityLocked) setFullName(e.target.value);
                   }}
                   required
-                  className={`w-full h-11 px-3.5 rounded-xl bg-zinc-900 border border-zinc-800 text-sm text-white focus:outline-none focus:border-sky-500 ${
+                  className={`w-full h-11 px-3.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-sm text-zinc-900 dark:text-white focus:outline-none focus:border-sky-500 ${
                     isIdentityLocked ? 'opacity-65 cursor-not-allowed' : ''
                   }`}
                 />
@@ -777,9 +1189,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
               <div>
                 <div className="flex items-center justify-between mb-1.5">
-                  <label className="block text-xs text-zinc-400">اسم المستخدم</label>
+                  <label className="block text-xs text-zinc-500 dark:text-zinc-400">
+                    {tr('اسم المستخدم', 'Username')}
+                  </label>
                   {isIdentityLocked && (
-                    <span className="text-[11px] text-sky-400 font-semibold">مقفل بالتوثيق</span>
+                    <span className="text-[11px] text-sky-500 dark:text-sky-400 font-semibold">
+                      {tr('مقفل بالتوثيق', 'Verified Lock')}
+                    </span>
                   )}
                 </div>
                 <div className="relative">
@@ -792,7 +1208,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                       if (!isIdentityLocked) setUsername(e.target.value);
                     }}
                     required
-                    className={`w-full h-11 pl-3.5 pr-8 rounded-xl bg-zinc-900 border border-zinc-800 text-sm text-white text-left focus:outline-none focus:border-sky-500 ${
+                    className={`w-full h-11 pl-3.5 pr-8 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-sm text-zinc-900 dark:text-white text-left focus:outline-none focus:border-sky-500 ${
                       isIdentityLocked ? 'opacity-65 cursor-not-allowed' : ''
                     }`}
                   />
@@ -802,47 +1218,96 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs text-zinc-400 mb-1.5">البريد الإلكتروني (Gmail)</label>
+                  <label className="block text-xs text-zinc-500 dark:text-zinc-400 mb-1.5">
+                    {tr('البريد الإلكتروني (Gmail)', 'Email (Gmail)')}
+                  </label>
                   <input
                     type="email"
                     dir="ltr"
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
                     placeholder="name@gmail.com"
-                    className="w-full h-11 px-3.5 rounded-xl bg-zinc-900 border border-zinc-800 text-sm text-white text-left focus:outline-none focus:border-sky-500"
+                    className="w-full h-11 px-3.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-sm text-zinc-900 dark:text-white text-left focus:outline-none focus:border-sky-500"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs text-zinc-400 mb-1.5">رقم الجوال</label>
+                  <label className="block text-xs text-zinc-500 dark:text-zinc-400 mb-1.5">
+                    {tr('رقم الجوال', 'Phone Number')}
+                  </label>
                   <input
                     type="tel"
                     dir="ltr"
                     value={phone}
                     onChange={(e) => setPhone(e.target.value)}
                     placeholder="+963..."
-                    className="w-full h-11 px-3.5 rounded-xl bg-zinc-900 border border-zinc-800 text-sm text-white text-left focus:outline-none focus:border-sky-500"
+                    className="w-full h-11 px-3.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-sm text-zinc-900 dark:text-white text-left focus:outline-none focus:border-sky-500"
                   />
                 </div>
               </div>
 
               <div>
-                <label className="block text-xs text-zinc-400 mb-1.5">السيرة الذاتية</label>
+                <label className="block text-xs text-zinc-500 dark:text-zinc-400 mb-1.5">
+                  {tr('السيرة الذاتية (اكتب @ للمنشن)', 'Bio (type @ to mention)')}
+                </label>
                 <textarea
                   rows={2}
                   value={bio}
                   onChange={(e) => setBio(e.target.value)}
-                  className="w-full p-3 rounded-xl bg-zinc-900 border border-zinc-800 text-sm text-white resize-none focus:outline-none focus:border-sky-500"
+                  placeholder={tr('اكتب نبذة عنك أو اذكر حسابات بـ @username...', 'Write a bio or mention @username...')}
+                  className="w-full p-3 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-sm text-zinc-900 dark:text-white placeholder:text-zinc-500 emoji-native resize-none focus:outline-none focus:border-sky-500"
                 />
+                {activeBioMentionQuery !== null && (
+                  <div className="mt-2">
+                    <MentionAutocomplete
+                      query={activeBioMentionQuery}
+                      users={mentionableUsers}
+                      excludeUserId={currentUser.id}
+                      onSelect={(u) => setBio((prev) => applyMentionReplacement(prev, u.username))}
+                    />
+                  </div>
+                )}
               </div>
 
-              {editError && <p className="text-xs text-rose-400">{editError}</p>}
+              {/* Account Privacy Setting Inside Edit Profile */}
+              <button
+                type="button"
+                onClick={() => setEditIsPrivate((prev) => !prev)}
+                className="w-full p-3 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-3 text-start transition-colors"
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <LockIcon className="w-5 h-5 text-zinc-600 dark:text-zinc-300 shrink-0" />
+                  <div className="min-w-0">
+                    <p className="text-xs font-bold text-zinc-900 dark:text-white">
+                      {tr('حساب خاص', 'Private Account')}
+                    </p>
+                    <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                      {editIsPrivate
+                        ? tr('المتابعون الموافق عليهم فقط يشاهدون محتواك', 'Only approved followers can see your content')
+                        : tr('يمكن للجميع مشاهدة منشوراتك وقصصك', 'Anyone can see your posts and stories')}
+                    </p>
+                  </div>
+                </div>
+                <span
+                  className={`w-11 h-6 rounded-full p-0.5 transition-colors shrink-0 flex items-center ${
+                    editIsPrivate ? 'bg-[#0095F6] justify-end' : 'bg-zinc-300 dark:bg-zinc-700 justify-start'
+                  }`}
+                >
+                  <span className="w-5 h-5 rounded-full bg-white shadow" />
+                </span>
+              </button>
+
+              {editError && <p className="text-xs text-rose-500 dark:text-rose-400">{editError}</p>}
 
               <button
                 type="submit"
                 disabled={saving || uploadingAvatar}
                 className="w-full h-11 rounded-xl bg-[#0095F6] hover:bg-[#1877F2] disabled:opacity-50 text-white text-sm font-semibold transition-colors"
               >
-                {saving ? 'جاري الحفظ...' : uploadingAvatar ? 'جاري رفع الصورة...' : 'حفظ التعديلات'}
+                {saving
+                  ? tr('جاري الحفظ...', 'Saving...')
+                  : uploadingAvatar
+                  ? tr('جاري رفع الصورة...', 'Uploading...')
+                  : tr('حفظ التعديلات', 'Save Changes')}
               </button>
             </form>
           </div>
@@ -852,19 +1317,21 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       {/* Multi-Account Switcher Modal */}
       {switcherOpen && (
         <div
-          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-end sm:items-center justify-center"
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center"
           onClick={() => setSwitcherOpen(false)}
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full sm:max-w-sm bg-zinc-950 border-t sm:border border-zinc-800 rounded-t-3xl sm:rounded-2xl p-4 space-y-3"
+            className="w-full sm:max-w-sm bg-white dark:bg-zinc-950 border-t sm:border border-zinc-200 dark:border-zinc-800 rounded-t-3xl sm:rounded-2xl p-4 space-y-3 shadow-2xl"
           >
-            <div className="flex items-center justify-between pb-2 border-b border-zinc-900">
-              <h3 className="text-sm font-display font-bold text-white">التبديل السريع بين الحسابات</h3>
+            <div className="flex items-center justify-between pb-2 border-b border-zinc-200 dark:border-zinc-900">
+              <h3 className="text-sm font-display font-bold text-zinc-900 dark:text-white">
+                {tr('التبديل السريع بين الحسابات', 'Switch Accounts')}
+              </h3>
               <button
                 type="button"
                 onClick={() => setSwitcherOpen(false)}
-                className="text-zinc-400 hover:text-white"
+                className="text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white"
               >
                 <CloseIcon className="w-5 h-5" />
               </button>
@@ -885,19 +1352,19 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                     }}
                     className={`w-full flex items-center justify-between p-3 rounded-xl border transition-colors ${
                       isCurrent
-                        ? 'bg-zinc-900 border-sky-500/60'
-                        : 'bg-zinc-950 border-zinc-800 hover:bg-zinc-900'
+                        ? 'bg-zinc-100 dark:bg-zinc-900 border-sky-500/60'
+                        : 'bg-white dark:bg-zinc-950 border-zinc-200 dark:border-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-900'
                     }`}
                   >
                     <div className="flex items-center gap-3 min-w-0">
                       <Avatar src={acc.avatar} name={acc.fullName} size="sm" />
-                      <div className="text-right min-w-0">
-                        <UserNameBadge name={acc.fullName} verified={acc.verified} className="text-xs font-bold text-white" />
-                        <p className="text-[11px] text-zinc-400 truncate" dir="ltr">@{acc.username}</p>
+                      <div className="text-start min-w-0">
+                        <UserNameBadge name={acc.fullName} verified={acc.verified} className="text-xs font-bold text-zinc-900 dark:text-white" />
+                        <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate" dir="ltr">@{acc.username}</p>
                       </div>
                     </div>
-                    <span className={`text-xs font-semibold ${isCurrent ? 'text-sky-400' : 'text-zinc-400'}`}>
-                      {isCurrent ? 'نشط الآن' : 'تبديل'}
+                    <span className={`text-xs font-semibold ${isCurrent ? 'text-sky-500 dark:text-sky-400' : 'text-zinc-500 dark:text-zinc-400'}`}>
+                      {isCurrent ? tr('نشط الآن', 'Active') : tr('تبديل', 'Switch')}
                     </span>
                   </button>
                 );
@@ -910,9 +1377,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 setSwitcherOpen(false);
                 onOpenAddAccount();
               }}
-              className="w-full h-11 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs font-semibold text-[#0095F6] transition-colors"
+              className="w-full h-11 rounded-xl bg-zinc-100 dark:bg-zinc-900 hover:bg-zinc-200 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-zinc-800 text-xs font-semibold text-[#0095F6] transition-colors"
             >
-              + إضافة حساب
+              {tr('+ إضافة حساب', '+ Add Account')}
             </button>
           </div>
         </div>
@@ -926,9 +1393,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full sm:max-w-sm bg-zinc-950 border-t sm:border border-zinc-800 rounded-t-3xl sm:rounded-2xl p-4 space-y-1.5"
+            className="w-full sm:max-w-sm bg-white dark:bg-zinc-950 border-t sm:border border-zinc-200 dark:border-zinc-800 rounded-t-3xl sm:rounded-2xl p-4 space-y-1.5 shadow-2xl"
           >
-            <div className="w-10 h-1 bg-zinc-700 rounded-full mx-auto mb-2 sm:hidden" />
+            <div className="w-10 h-1 bg-zinc-300 dark:bg-zinc-700 rounded-full mx-auto mb-2 sm:hidden" />
 
             <button
               type="button"
@@ -942,9 +1409,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   targetUsername: profileUser.username,
                 });
               }}
-              className="w-full px-4 py-3.5 rounded-xl hover:bg-amber-500/10 text-right text-sm font-semibold text-amber-400 transition-colors"
+              className="w-full px-4 py-3.5 rounded-xl hover:bg-amber-500/10 text-start text-sm font-semibold text-amber-500 dark:text-amber-400 transition-colors"
             >
-              الإبلاغ عن الحساب
+              {tr('الإبلاغ عن الحساب', 'Report Account')}
             </button>
 
             {!profileUser.isOfficial && (
@@ -954,22 +1421,22 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   setOtherOptionsOpen(false);
                   await onToggleBlockUser(profileUser.id);
                 }}
-                className={`w-full px-4 py-3.5 rounded-xl text-right text-sm font-semibold transition-colors ${
+                className={`w-full px-4 py-3.5 rounded-xl text-start text-sm font-semibold transition-colors ${
                   isBlocked
-                    ? 'text-emerald-400 hover:bg-emerald-500/10'
-                    : 'text-rose-400 hover:bg-rose-500/10'
+                    ? 'text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/10'
+                    : 'text-rose-500 dark:text-rose-400 hover:bg-rose-500/10'
                 }`}
               >
-                {isBlocked ? 'إلغاء حظر المستخدم' : 'حظر المستخدم'}
+                {isBlocked ? tr('إلغاء حظر المستخدم', 'Unblock User') : tr('حظر المستخدم', 'Block User')}
               </button>
             )}
 
             <button
               type="button"
               onClick={() => setOtherOptionsOpen(false)}
-              className="w-full px-4 py-3.5 rounded-xl hover:bg-zinc-900 text-right text-sm text-zinc-400 transition-colors"
+              className="w-full px-4 py-3.5 rounded-xl hover:bg-zinc-100 dark:hover:bg-zinc-900 text-start text-sm text-zinc-500 dark:text-zinc-400 transition-colors"
             >
-              إلغاء
+              {tr('إلغاء', 'Cancel')}
             </button>
           </div>
         </div>
@@ -978,21 +1445,21 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       {/* Blocked Accounts Management Sheet */}
       {blockedListOpen && isOwnProfile && (
         <div
-          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-end sm:items-center justify-center"
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center"
           onClick={() => setBlockedListOpen(false)}
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full sm:max-w-md max-h-[75vh] bg-zinc-950 border-t sm:border border-zinc-800 rounded-t-3xl sm:rounded-2xl p-4 flex flex-col gap-3"
+            className="w-full sm:max-w-md max-h-[75vh] bg-white dark:bg-zinc-950 border-t sm:border border-zinc-200 dark:border-zinc-800 rounded-t-3xl sm:rounded-2xl p-4 flex flex-col gap-3 shadow-2xl"
           >
-            <div className="flex items-center justify-between pb-2 border-b border-zinc-900">
-              <h3 className="text-sm font-display font-bold text-white">
-                الحسابات المحظورة ({blockedUserIds.length})
+            <div className="flex items-center justify-between pb-2 border-b border-zinc-200 dark:border-zinc-900">
+              <h3 className="text-sm font-display font-bold text-zinc-900 dark:text-white">
+                {tr('الحسابات المحظورة', 'Blocked Accounts')} ({blockedUserIds.length})
               </h3>
               <button
                 type="button"
                 onClick={() => setBlockedListOpen(false)}
-                className="text-zinc-400 hover:text-white"
+                className="text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white"
               >
                 <CloseIcon className="w-5 h-5" />
               </button>
@@ -1001,7 +1468,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             <div className="flex-1 overflow-y-auto space-y-2">
               {blockedUserIds.length === 0 ? (
                 <p className="text-center text-xs text-zinc-500 py-10">
-                  لا توجد أي حسابات محظورة حالياً
+                  {tr('لا توجد أي حسابات محظورة حالياً', 'No blocked accounts')}
                 </p>
               ) : (
                 blockedUserIds.map((uid) => {
@@ -1010,7 +1477,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   return (
                     <div
                       key={uid}
-                      className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-zinc-900/70 border border-zinc-800"
+                      className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-zinc-50 dark:bg-zinc-900/70 border border-zinc-200 dark:border-zinc-800"
                     >
                       <div className="flex items-center gap-2.5 min-w-0">
                         <Avatar src={target.avatar} name={target.fullName} size="sm" />
@@ -1018,9 +1485,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                           <UserNameBadge
                             name={target.fullName}
                             verified={target.verified}
-                            className="text-xs font-bold text-white"
+                            className="text-xs font-bold text-zinc-900 dark:text-white"
                           />
-                          <p className="text-[11px] text-zinc-400 truncate" dir="ltr">
+                          <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate" dir="ltr">
                             @{target.username}
                           </p>
                         </div>
@@ -1028,9 +1495,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                       <button
                         type="button"
                         onClick={() => onToggleBlockUser(uid)}
-                        className="px-3.5 py-1.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-xs font-semibold text-emerald-400 shrink-0 transition-colors"
+                        className="px-3.5 py-1.5 rounded-xl bg-zinc-200 dark:bg-zinc-800 hover:bg-zinc-300 dark:hover:bg-zinc-700 text-xs font-semibold text-emerald-600 dark:text-emerald-400 shrink-0 transition-colors"
                       >
-                        إلغاء الحظر
+                        {tr('إلغاء الحظر', 'Unblock')}
                       </button>
                     </div>
                   );
@@ -1042,44 +1509,44 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       )}
 
       {/* Followers / Following Interactive Modal */}
-      {followListKind && (
+      {followListKind && canViewContent && (
         <div
-          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-end sm:items-center justify-center"
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center"
           onClick={() => setFollowListKind(null)}
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full sm:max-w-md h-[76vh] bg-zinc-950 border-t sm:border border-zinc-800 rounded-t-3xl sm:rounded-2xl p-4 flex flex-col gap-3"
+            className="w-full sm:max-w-md h-[76vh] bg-white dark:bg-zinc-950 border-t sm:border border-zinc-200 dark:border-zinc-800 rounded-t-3xl sm:rounded-2xl p-4 flex flex-col gap-3 shadow-2xl"
           >
-            <div className="flex items-center justify-between pb-2 border-b border-zinc-900">
+            <div className="flex items-center justify-between pb-2 border-b border-zinc-200 dark:border-zinc-900">
               <div className="flex items-center gap-2">
                 <button
                   type="button"
                   onClick={() => setFollowListKind('followers')}
                   className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${
                     followListKind === 'followers'
-                      ? 'bg-zinc-800 text-white'
-                      : 'text-zinc-400 hover:text-white'
+                      ? 'bg-zinc-200 dark:bg-zinc-800 text-zinc-900 dark:text-white'
+                      : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white'
                   }`}
                 >
-                  المتابِعون ({followerUsers.length})
+                  {tr('المتابِعون', 'Followers')} ({followerUsers.length})
                 </button>
                 <button
                   type="button"
                   onClick={() => setFollowListKind('following')}
                   className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${
                     followListKind === 'following'
-                      ? 'bg-zinc-800 text-white'
-                      : 'text-zinc-400 hover:text-white'
+                      ? 'bg-zinc-200 dark:bg-zinc-800 text-zinc-900 dark:text-white'
+                      : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white'
                   }`}
                 >
-                  يتابع ({followingUsers.length})
+                  {tr('يتابع', 'Following')} ({followingUsers.length})
                 </button>
               </div>
               <button
                 type="button"
                 onClick={() => setFollowListKind(null)}
-                className="text-zinc-400 hover:text-white"
+                className="text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white"
               >
                 <CloseIcon className="w-5 h-5" />
               </button>
@@ -1089,8 +1556,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               type="text"
               value={followSearch}
               onChange={(e) => setFollowSearch(e.target.value)}
-              placeholder="ابحث في القائمة..."
-              className="w-full h-9 px-3 rounded-xl bg-zinc-900 border border-zinc-800 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-zinc-700"
+              placeholder={tr('ابحث في القائمة...', 'Search list...')}
+              className="w-full h-9 px-3 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-xs text-zinc-900 dark:text-white placeholder:text-zinc-500 focus:outline-none focus:border-zinc-400 dark:focus:border-zinc-700"
             />
 
             <div className="flex-1 overflow-y-auto space-y-2">
@@ -1110,18 +1577,19 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   return (
                     <p className="text-center text-xs text-zinc-500 py-12">
                       {followListKind === 'followers'
-                        ? 'لا يوجد متابعون في القائمة حالياً'
-                        : 'لا يتابع أي حساب حالياً'}
+                        ? tr('لا يوجد متابعون في القائمة حالياً', 'No followers yet')
+                        : tr('لا يتابع أي حساب حالياً', 'Not following anyone yet')}
                     </p>
                   );
                 }
 
                 return visibleList.map((u) => {
                   const amFollowing = Boolean(currentUser.followingIds?.[u.id]);
+                  const amRequested = Boolean(u.followRequestIds?.[currentUser.id]);
                   return (
                     <div
                       key={u.id}
-                      className="flex items-center justify-between gap-2.5 p-2.5 rounded-xl bg-zinc-900/60 border border-zinc-800/80"
+                      className="flex items-center justify-between gap-2.5 p-2.5 rounded-xl bg-zinc-50 dark:bg-zinc-900/60 border border-zinc-200 dark:border-zinc-800/80"
                     >
                       <button
                         type="button"
@@ -1129,16 +1597,16 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                           setFollowListKind(null);
                           onOpenProfile(u.id);
                         }}
-                        className="flex items-center gap-2.5 min-w-0 flex-1 text-right"
+                        className="flex items-center gap-2.5 min-w-0 flex-1 text-start"
                       >
                         <Avatar src={u.avatar} name={u.fullName} size="sm" />
                         <div className="min-w-0">
                           <UserNameBadge
                             name={u.fullName}
                             verified={u.verified}
-                            className="text-xs font-bold text-white"
+                            className="text-xs font-bold text-zinc-900 dark:text-white"
                           />
-                          <p className="text-[11px] text-zinc-400 truncate" dir="ltr">
+                          <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate" dir="ltr">
                             @{u.username}
                           </p>
                         </div>
@@ -1149,12 +1617,16 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                           type="button"
                           onClick={() => onToggleFollow(u.id)}
                           className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold shrink-0 transition-colors ${
-                            amFollowing
-                              ? 'bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700'
+                            amFollowing || amRequested
+                              ? 'bg-zinc-200 dark:bg-zinc-800 hover:bg-zinc-300 dark:hover:bg-zinc-700 text-zinc-800 dark:text-zinc-200 border border-zinc-300 dark:border-zinc-700'
                               : 'bg-[#0095F6] hover:bg-[#1877F2] text-white'
                           }`}
                         >
-                          {amFollowing ? 'تتابعه' : 'متابعة'}
+                          {amFollowing
+                            ? tr('تتابعه', 'Following')
+                            : amRequested
+                            ? tr('تم الطلب', 'Requested')
+                            : tr('متابعة', 'Follow')}
                         </button>
                       )}
                     </div>

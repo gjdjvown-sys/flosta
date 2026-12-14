@@ -2,12 +2,22 @@
 <html lang="ar" dir="rtl" class="dark">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <meta name="theme-color" content="#000000" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Flosta" />
+    <link rel="manifest" href="/manifest.json" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/pwa-192x192.png" />
+    <link rel="icon" type="image/png" sizes="512x512" href="/pwa-512x512.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
     <title>فلوستا - Flosta</title>
     <meta name="description" content="منصة تواصل اجتماعي متكاملة باللغة العربية للتصوير، الريلز، المحادثات الفورية، البث المباشر، والمحفظة الرقمية." />
     <meta property="og:title" content="فلوستا - Flosta" />
     <meta property="og:description" content="منصة تواصل اجتماعي متكاملة باللغة العربية للتصوير، الريلز، المحادثات الفورية، البث المباشر، والمحفظة الرقمية." />
     <meta property="og:type" content="website" />
+    <meta property="og:image" content="/pwa-512x512.png" />
     <meta name="twitter:card" content="summary_large_image" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -16,6 +26,7 @@
   <body class="bg-black text-zinc-100 antialiased selection:bg-sky-500/30 selection:text-white">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
+    <script data-cfasync="false" async src="https://afders.org/1/65cbaf5fcb4202ad2bcae2e765343096"></script>
   </body>
 </html>
 
