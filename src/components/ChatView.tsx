@@ -1626,12 +1626,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
           hasActiveConversation ? 'hidden sm:flex' : 'flex'
         } relative w-full sm:w-80 lg:w-96 flex-col border-l border-zinc-900 bg-zinc-950 h-full`}
       >
-        <PullToRefreshIndicator
-          pullDistance={sidebarPtr.pullDistance}
-          refreshing={sidebarPtr.refreshing}
-          positioning="absolute"
-          topOffsetClass="top-28"
-        />
         <div className="px-4 py-3.5 border-b border-zinc-900 flex items-center justify-between gap-2">
           <h2 className="text-base font-display font-bold text-white">المحادثات</h2>
           <div className="flex items-center gap-1.5">
@@ -1822,7 +1816,14 @@ export const ChatView: React.FC<ChatViewProps> = ({
           </div>
         )}
 
-        <div ref={sidebarScrollRef} className="flex-1 overflow-y-auto divide-y divide-zinc-900/60 mt-1">
+        <div className="relative flex-1 overflow-hidden flex flex-col mt-1">
+          <PullToRefreshIndicator
+            pullDistance={sidebarPtr.pullDistance}
+            refreshing={sidebarPtr.refreshing}
+            positioning="absolute"
+            topOffsetClass="top-2"
+          />
+          <div ref={sidebarScrollRef} className="flex-1 overflow-y-auto divide-y divide-zinc-900/60">
           {sidebarTab === 'chats' && (
             <>
               {/* Active Private Groups */}
@@ -2004,6 +2005,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
             </>
           )}
         </div>
+      </div>
       </aside>
 
       {/* Active Conversation Pane */}
