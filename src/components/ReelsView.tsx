@@ -94,8 +94,8 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
   const [soundBadge, setSoundBadge] = useState<{ slideKey: string; muted: boolean; key: number } | null>(
     null
   );
-  const [pullUiDistance, setPullUiDistance] = useState(0);
   const [ptrRefreshing, setPtrRefreshing] = useState(false);
+  const [refreshNonce, setRefreshNonce] = useState(0);
   const [posterHiddenMap, setPosterHiddenMap] = useState<Record<string, boolean>>({});
   const [heartPopKey, setHeartPopKey] = useState<string | null>(null);
   const [optionsReel, setOptionsReel] = useState<PostItem | null>(null);
@@ -117,9 +117,9 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
     );
   }, [reels]);
 
-  // Reset cycles when reel source changes
+  // Ensure at least 3 cycles loaded when reel source changes without resetting deeper scroll
   useEffect(() => {
-    setCyclesLoaded(3);
+    setCyclesLoaded((c) => Math.max(c, 3));
   }, [realVideoReels.length]);
 
   // Unified virtualized timeline with endless cycle generation and sponsored ads
@@ -129,26 +129,26 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
     let reelCounter = 0;
 
     for (let c = 0; c < cyclesLoaded; c++) {
-      const cycleReels = getPermutedReels(realVideoReels, c);
+      const cycleReels = getPermutedReels(realVideoReels, c + refreshNonce);
       cycleReels.forEach((reel, idxInCycle) => {
         reelCounter++;
         out.push({
           kind: 'reel',
           id: reel.id,
-          slideKey: `${reel.id}__c${c}__${idxInCycle}`,
+          slideKey: `${reel.id}__c${c}__r${refreshNonce}__${idxInCycle}`,
           reel,
         });
         if (reelCounter % REELS_AD_INTERVAL === 0) {
           out.push({
             kind: 'ad',
             id: `ad_c${c}_${idxInCycle}`,
-            slideKey: `ad_c${c}_${idxInCycle}`,
+            slideKey: `ad_c${c}_r${refreshNonce}_${idxInCycle}`,
           });
         }
       });
     }
     return out;
-  }, [realVideoReels, cyclesLoaded]);
+  }, [realVideoReels, cyclesLoaded, refreshNonce]);
 
   const [activeSlideIndex, setActiveSlideIndex] = useState(() => {
     if (!initialReelId) return 0;
@@ -171,6 +171,9 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
   const lastTapKeyRef = useRef<string | null>(null);
   const recordedViewsRef = useRef<Set<string>>(new Set());
 
+  const activeSlideIndexRef = useRef(activeSlideIndex);
+  activeSlideIndexRef.current = activeSlideIndex;
+
   const swipeStateRef = useRef<{
     active: boolean;
     startX: number;
@@ -179,7 +182,6 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
     startTime: number;
     isVerticalDrag: boolean;
     isHorizontalIgnore: boolean;
-    isPullRefresh: boolean;
     startIndex: number;
   } | null>(null);
 
@@ -246,6 +248,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
         setCyclesLoaded((c) => c + 2);
       }
       const clamped = Math.max(0, Math.min(timelineSlides.length - 1, nextIdx));
+      activeSlideIndexRef.current = clamped;
       setActiveSlideIndex(clamped);
       applyTrackOffset(clamped, animate);
     },
@@ -292,16 +295,20 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
     }
   }, [activeReelObj]);
 
-  // Listen for Reels scroll-to-top and refresh events
+  // Listen for Reels scroll-to-top and tab-triggered refresh events
   const triggerRefresh = useCallback(() => {
-    if (!onRefreshRef.current || ptrRefreshing) return;
+    if (ptrRefreshing) return;
     setPtrRefreshing(true);
-    Promise.resolve(onRefreshRef.current())
-      .catch(() => undefined)
-      .finally(() => {
-        setPtrRefreshing(false);
-        setPullUiDistance(0);
-      });
+    setRefreshNonce((n) => n + 1);
+    const refreshTask = onRefreshRef.current
+      ? Promise.resolve(onRefreshRef.current())
+      : Promise.resolve();
+    Promise.all([
+      refreshTask.catch(() => undefined),
+      new Promise((resolve) => window.setTimeout(resolve, 420)),
+    ]).finally(() => {
+      setPtrRefreshing(false);
+    });
   }, [ptrRefreshing]);
 
   useEffect(() => {
@@ -558,8 +565,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
       startTime: performance.now(),
       isVerticalDrag: false,
       isHorizontalIgnore: false,
-      isPullRefresh: false,
-      startIndex: activeSlideIndex,
+      startIndex: activeSlideIndexRef.current,
     };
   };
 
@@ -595,19 +601,15 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
     const vh = viewportRef.current?.clientHeight || viewportHeightRef.current || 720;
     const baseOffset = -st.startIndex * vh;
 
-    // Pull-to-Refresh at slide 0 pulling down
+    // At the very first reel pulling down: gentle rubber-band bounce only (NO pull-to-refresh)
     if (st.startIndex === 0 && dy > 0) {
-      st.isPullRefresh = true;
-      const dampened = Math.min(110, dy * 0.42);
-      trackRef.current.style.transform = `translate3d(0, ${dampened * 0.45}px, 0)`;
-      if (onRefreshRef.current) {
-        setPullUiDistance(dampened);
-      }
+      const rubberDy = Math.min(48, dy * 0.22);
+      trackRef.current.style.transform = `translate3d(0, ${rubberDy}px, 0)`;
       return;
     }
 
-    st.isPullRefresh = false;
-    trackRef.current.style.transform = `translate3d(0, ${baseOffset + dy}px, 0)`;
+    const clampedDy = Math.max(-vh, Math.min(vh, dy));
+    trackRef.current.style.transform = `translate3d(0, ${baseOffset + clampedDy}px, 0)`;
   };
 
   const handleTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
@@ -621,34 +623,20 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
     const dt = Math.max(12, performance.now() - st.startTime);
     const velocity = dy / dt; // px per ms
 
-    if (st.isPullRefresh) {
-      applyTrackOffset(0, true);
-      if (dy >= 72 && onRefreshRef.current) {
-        triggerRefresh();
-      } else {
-        setPullUiDistance(0);
-      }
-      window.setTimeout(() => {
-        suppressNextTapRef.current = false;
-      }, 80);
-      return;
-    }
-
     if (!st.isVerticalDrag) return;
 
-    // Swipe down to next slide (infinite continuous scrolling)
+    // Swipe up to next video (infinite continuous scrolling)
     if (dy <= -32 || (dy <= -14 && velocity <= -0.24)) {
       if (st.startIndex >= timelineSlides.length - 1) {
         setCyclesLoaded((c) => c + 2);
-        goToSlide(st.startIndex + 1, true);
-      } else {
-        goToSlide(st.startIndex + 1, true);
       }
+      goToSlide(st.startIndex + 1, true);
     } else if (dy >= 32 || (dy >= 14 && velocity >= 0.24)) {
+      // Swipe down to return smoothly to previous video (like TikTok & Instagram)
       if (st.startIndex > 0) {
         goToSlide(st.startIndex - 1, true);
       } else {
-        applyTrackOffset(st.startIndex, true);
+        applyTrackOffset(0, true);
       }
     } else {
       applyTrackOffset(st.startIndex, true);
@@ -698,10 +686,10 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
       )}
 
       <PullToRefreshIndicator
-        pullDistance={pullUiDistance}
+        pullDistance={0}
         refreshing={ptrRefreshing}
         positioning="fixed"
-        topOffsetClass="top-4"
+        topOffsetClass="top-14"
       />
 
       {timelineSlides.length === 0 ? (
@@ -721,7 +709,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
           onTouchEnd={handleTouchEnd}
           onTouchCancel={handleTouchEnd}
           onWheel={handleWheel}
-          className="relative w-full h-full overflow-hidden sm:rounded-2xl sm:border sm:border-zinc-800 bg-black touch-none select-none"
+          className="relative w-full h-full overflow-hidden overscroll-none sm:rounded-2xl sm:border sm:border-zinc-800 bg-black touch-none select-none"
         >
           <div
             ref={trackRef}

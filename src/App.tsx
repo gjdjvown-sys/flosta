@@ -700,8 +700,7 @@ export default function App() {
       return true;
     }
     lastReelsBackPressRef.current = now;
-    window.dispatchEvent(new CustomEvent('flosta:reels-refresh'));
-    showToast('تم تحديث الريلز · اضغط رجوع مرتين سريعاً للعودة للرئيسية');
+    showToast(tr('اضغط رجوع مرة أخرى للعودة للرئيسية', 'Press back again to return Home'));
     return false;
   });
   useBackHandler(chatOpen, () => setChatOpen(false));
@@ -2932,10 +2931,12 @@ export default function App() {
                 onClick={() => {
                   if (activeTab === item.id) {
                     if (item.id === 'reels') {
-                      window.dispatchEvent(new CustomEvent('flosta:reels-scroll-top'));
+                      window.dispatchEvent(new CustomEvent('flosta:reels-refresh'));
                     } else {
                       mainScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
                     }
+                  } else if (item.id === 'reels') {
+                    void refreshFeedAndAccountData('reels');
                   }
                   setActiveTab(item.id as NavTab);
                   if (item.id === 'profile') setViewedProfileId(null);
@@ -3568,7 +3569,9 @@ export default function App() {
           type="button"
           onClick={() => {
             if (activeTab === 'reels') {
-              window.dispatchEvent(new CustomEvent('flosta:reels-scroll-top'));
+              window.dispatchEvent(new CustomEvent('flosta:reels-refresh'));
+            } else {
+              void refreshFeedAndAccountData('reels');
             }
             setActiveTab('reels');
           }}
