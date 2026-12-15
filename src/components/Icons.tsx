@@ -121,6 +121,37 @@ export const ShareIcon: React.FC<IconProps> = ({ className = 'w-6 h-6' }) => (
   </svg>
 );
 
+export const RepostIcon: React.FC<IconProps> = ({ className = 'w-6 h-6', filled }) => (
+  <svg
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth={filled ? '2.2' : '1.85'}
+    className={className}
+  >
+    <path
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      d="M17 2l4 4-4 4"
+    />
+    <path
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      d="M3 11V9a4 4 0 014-4h14"
+    />
+    <path
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      d="M7 22l-4-4 4-4"
+    />
+    <path
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      d="M21 13v2a4 4 0 01-4 4H3"
+    />
+  </svg>
+);
+
 export const MessengerIcon: React.FC<IconProps> = ({ className = 'w-6 h-6' }) => (
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className={className}>
     <path

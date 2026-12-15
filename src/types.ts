@@ -208,6 +208,17 @@ export interface BackgroundUploadJob {
   caption?: string;
 }
 
+export interface RepostMeta {
+  postId: string;
+  authorId: string;
+  authorName: string;
+  authorUsername: string;
+  authorAvatar?: string;
+  originalCaption?: string;
+  originalType: 'post' | 'reel';
+  originalCreatedAt?: number;
+}
+
 export interface PostItem {
   id: string;
   userId: string;
@@ -220,6 +231,10 @@ export interface PostItem {
   trimStart?: number;
   trimEnd?: number;
   soundTrack?: ReelSoundTrack;
+  repostOf?: RepostMeta;
+  repostNote?: string;
+  repostedBy?: Record<string, boolean>;
+  repostsCount?: number;
   likes: Record<string, boolean>;
   baseLikesCount?: number;
   comments?: Record<string, PostComment>;
@@ -484,6 +499,7 @@ export type NotificationType =
   | 'follow_request'
   | 'call'
   | 'mention'
+  | 'repost'
   | 'story_reaction'
   | 'story_question'
   | 'report_result'

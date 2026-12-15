@@ -12,6 +12,7 @@ import {
   HeartIcon,
   LockIcon,
   MoreDotsIcon,
+  RepostIcon,
   ShareIcon,
 } from './Icons';
 import { RichMentionText } from './RichMentionText';
@@ -37,6 +38,7 @@ interface PostCardProps {
   onOpenReels?: (post: PostItem) => void;
   onDeletePost?: (post: PostItem) => void;
   onRecordView?: (post: PostItem) => void;
+  onRepostPost?: (post: PostItem) => void;
 }
 
 export const PostCard: React.FC<PostCardProps> = React.memo(({
@@ -57,6 +59,7 @@ export const PostCard: React.FC<PostCardProps> = React.memo(({
   onOpenReels,
   onDeletePost,
   onRecordView,
+  onRepostPost,
 }) => {
   const { tr } = useAppPreferences();
   const [showHeartAnim, setShowHeartAnim] = useState(false);
@@ -76,7 +79,9 @@ export const PostCard: React.FC<PostCardProps> = React.memo(({
   const likesCount = (post.baseLikesCount || 0) + Object.keys(post.likes || {}).length;
   const commentsCount = Object.keys(post.comments || {}).length;
   const viewsCount = Math.max(post.viewsCount || 0, Object.keys(post.viewedBy || {}).length);
+  const repostsCount = Math.max(post.repostsCount || 0, Object.keys(post.repostedBy || {}).length);
   const isLiked = Boolean(post.likes?.[currentUser.id]);
+  const isRepostedByMe = Boolean(post.repostedBy?.[currentUser.id]);
 
   // Enforce strictly ONE playing video across the entire feed at any moment
   useEffect(() => {
@@ -229,6 +234,31 @@ export const PostCard: React.FC<PostCardProps> = React.memo(({
 
   return (
     <article className="border-b border-zinc-200 dark:border-zinc-900 pb-5 mb-2 cv-auto-post">
+      {post.repostOf && (
+        <div className="px-3.5 pt-2.5 pb-0.5 flex items-center gap-1.5 text-[11px] font-semibold text-emerald-600 dark:text-emerald-400">
+          <RepostIcon className="w-3.5 h-3.5 shrink-0" filled />
+          <button
+            type="button"
+            onClick={() => author && onOpenProfile(author.id)}
+            className="hover:underline truncate"
+          >
+            {tr(
+              `أعاد ${author?.fullName || 'مستخدم'} النشر`,
+              `${author?.fullName || 'User'} reposted`
+            )}
+          </button>
+          <span className="text-zinc-400 dark:text-zinc-500">·</span>
+          <button
+            type="button"
+            onClick={() => post.repostOf?.authorId && onOpenProfile(post.repostOf.authorId)}
+            className="text-zinc-500 dark:text-zinc-400 hover:underline truncate"
+            dir="ltr"
+          >
+            @{post.repostOf.authorUsername}
+          </button>
+        </div>
+      )}
+
       {/* Header */}
       <div className="flex items-center justify-between px-3 py-2.5">
         <div className="flex items-center gap-2.5 min-w-0">
@@ -343,6 +373,16 @@ export const PostCard: React.FC<PostCardProps> = React.memo(({
           )}
         </div>
       </div>
+
+      {post.repostOf && post.repostNote && (
+        <div className="px-3.5 pb-2.5 text-sm text-zinc-900 dark:text-zinc-100 leading-relaxed emoji-native">
+          <RichMentionText
+            text={post.repostNote}
+            users={users}
+            onMentionClick={onOpenProfile}
+          />
+        </div>
+      )}
 
       {/* Media (Single tap opens Reels, Double tap likes) */}
       <div
@@ -504,6 +544,25 @@ export const PostCard: React.FC<PostCardProps> = React.memo(({
           >
             <ShareIcon className="w-6 h-6" />
           </button>
+          {onRepostPost && (
+            <button
+              type="button"
+              onClick={() => onRepostPost(post)}
+              aria-label={tr('إعادة نشر', 'Repost')}
+              className={`min-h-[42px] px-2 flex items-center justify-center gap-1 hover:opacity-80 transition-transform active:scale-90 ${
+                isRepostedByMe
+                  ? 'text-emerald-500'
+                  : 'text-zinc-900 dark:text-zinc-100'
+              }`}
+            >
+              <RepostIcon filled={isRepostedByMe} className="w-[22px] h-[22px]" />
+              {repostsCount > 0 && (
+                <span className="text-xs font-mono-num font-semibold">
+                  {formatCompactNumber(repostsCount)}
+                </span>
+              )}
+            </button>
+          )}
         </div>
 
         <button
@@ -531,21 +590,40 @@ export const PostCard: React.FC<PostCardProps> = React.memo(({
           )}
         </div>
 
-        {post.caption && (
-          <p className="text-sm text-zinc-800 dark:text-zinc-200 leading-relaxed">
-            <button
-              type="button"
-              onClick={() => author && onOpenProfile(author.id)}
-              className="font-bold text-zinc-900 dark:text-white me-1.5 hover:underline"
-            >
-              {author?.fullName || tr('فلوستا', 'Flosta')}
-            </button>
-            <RichMentionText
-              text={post.caption}
-              users={users}
-              onMentionClick={onOpenProfile}
-            />
-          </p>
+        {post.repostOf ? (
+          post.repostOf.originalCaption ? (
+            <p className="text-xs sm:text-sm text-zinc-700 dark:text-zinc-300 leading-relaxed">
+              <button
+                type="button"
+                onClick={() => post.repostOf?.authorId && onOpenProfile(post.repostOf.authorId)}
+                className="font-bold text-zinc-900 dark:text-white me-1.5 hover:underline"
+              >
+                {post.repostOf.authorName}
+              </button>
+              <RichMentionText
+                text={post.repostOf.originalCaption}
+                users={users}
+                onMentionClick={onOpenProfile}
+              />
+            </p>
+          ) : null
+        ) : (
+          post.caption && (
+            <p className="text-sm text-zinc-800 dark:text-zinc-200 leading-relaxed">
+              <button
+                type="button"
+                onClick={() => author && onOpenProfile(author.id)}
+                className="font-bold text-zinc-900 dark:text-white me-1.5 hover:underline"
+              >
+                {author?.fullName || tr('فلوستا', 'Flosta')}
+              </button>
+              <RichMentionText
+                text={post.caption}
+                users={users}
+                onMentionClick={onOpenProfile}
+              />
+            </p>
+          )
         )}
 
         {commentsCount > 0 && (

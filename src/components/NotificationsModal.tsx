@@ -42,6 +42,7 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
     follow_request: tr('طلب متابعة لحسابك الخاص', 'Follow request'),
     call: tr('مكالمة واردة', 'Incoming call'),
     mention: tr('إشارة (@)', 'Mention (@)'),
+    repost: tr('إعادة نشر', 'Repost'),
     story_reaction: tr('تفاعل مع قصتك', 'Story reaction'),
     story_question: tr('سؤال في قصتك', 'Story question'),
     report_result: tr('قرار إدارة فلوستا', 'Flosta moderation update'),

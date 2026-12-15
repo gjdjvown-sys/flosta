@@ -34,7 +34,7 @@ export const RichMentionText: React.FC<{
   return (
     <span className={className}>
       {parts.map((part, idx) => {
-        if (part.startsWith('@') && part.length > 1) {
+        if (typeof part === 'string' && part.startsWith('@') && part.length > 1) {
           const handle = part.slice(1).toLowerCase();
           const matchedUser = users.find(
             (u) => typeof u?.username === 'string' && u.username.toLowerCase() === handle

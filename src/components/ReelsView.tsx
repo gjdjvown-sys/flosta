@@ -24,6 +24,7 @@ import {
   HeartIcon,
   LockIcon,
   MoreDotsIcon,
+  RepostIcon,
   ShareIcon,
 } from './Icons';
 import { PullToRefreshIndicator } from './PullToRefresh';
@@ -45,6 +46,7 @@ interface ReelsViewProps {
   onOpenProfile: (userId: string) => void;
   onDeleteReel?: (reel: PostItem) => void;
   onRecordView?: (reel: PostItem) => void;
+  onRepostReel?: (reel: PostItem) => void;
   onUseSound?: (sound: ReelSoundTrack, targetKind: 'reel' | 'story') => void;
   onRefresh?: () => Promise<void> | void;
 }
@@ -82,6 +84,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
   onOpenProfile,
   onDeleteReel,
   onRecordView,
+  onRepostReel,
   onUseSound,
   onRefresh,
 }) => {
@@ -785,6 +788,11 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
               const likesCount =
                 (reel.baseLikesCount || 0) + Object.keys(reel.likes || {}).length;
               const commentsCount = Object.keys(reel.comments || {}).length;
+              const repostsCount = Math.max(
+                reel.repostsCount || 0,
+                Object.keys(reel.repostedBy || {}).length
+              );
+              const isRepostedByMe = Boolean(reel.repostedBy?.[currentUser.id]);
               const shouldPreloadVideo = Math.abs(slideIdx - activeSlideIndex) <= 1;
               const reelSound = getReelSoundInfo(reel);
               const hasExternalSound = Boolean(reel.soundTrack?.sourceAudioUrl);
@@ -988,6 +996,29 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                       </span>
                     </button>
 
+                    {onRepostReel && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onRepostReel(reel);
+                        }}
+                        aria-label={tr('إعادة نشر الريلز', 'Repost reel')}
+                        className={`flex flex-col items-center gap-0.5 active:scale-90 transition-transform drop-shadow-[0_2px_6px_rgba(0,0,0,0.75)] ${
+                          isRepostedByMe ? 'text-emerald-400' : 'text-white'
+                        }`}
+                      >
+                        <div className="w-10 h-10 flex items-center justify-center">
+                          <RepostIcon filled={isRepostedByMe} className="w-7 h-7" />
+                        </div>
+                        {repostsCount > 0 && (
+                          <span className="text-[11px] font-mono-num font-semibold">
+                            {formatCompactNumber(repostsCount)}
+                          </span>
+                        )}
+                      </button>
+                    )}
+
                     <button
                       type="button"
                       onClick={(e) => {
@@ -1045,6 +1076,17 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
 
                   {/* Bottom Author, Caption & Sound Ticker */}
                   <div className="absolute inset-x-0 bottom-0 z-20 p-4 ps-4 pe-16 pt-20 bg-gradient-to-t from-black/85 via-black/45 to-transparent">
+                    {reel.repostOf && (
+                      <div className="mb-2 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/20 border border-emerald-400/35 text-[11px] font-semibold text-emerald-300">
+                        <RepostIcon className="w-3.5 h-3.5 shrink-0" filled />
+                        <span>
+                          {tr(
+                            `أعاد ${author?.fullName || 'مستخدم'} النشر من @${reel.repostOf.authorUsername}`,
+                            `Reposted by ${author?.fullName || 'User'} · @${reel.repostOf.authorUsername}`
+                          )}
+                        </span>
+                      </div>
+                    )}
                     <div className="flex items-center gap-2.5 mb-2 flex-wrap">
                       <Avatar
                         src={author?.avatar}
@@ -1087,10 +1129,19 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                         </button>
                       )}
                     </div>
-                    {reel.caption && (
-                      <p className="text-xs sm:text-sm text-zinc-100 leading-relaxed line-clamp-2 mb-2 emoji-native">
+                    {reel.repostOf && reel.repostNote && (
+                      <p className="text-xs sm:text-sm text-white font-medium leading-relaxed line-clamp-2 mb-1.5 emoji-native">
                         <RichMentionText
-                          text={reel.caption}
+                          text={reel.repostNote}
+                          users={Object.values(usersMap)}
+                          onMentionClick={onOpenProfile}
+                        />
+                      </p>
+                    )}
+                    {(reel.repostOf ? reel.repostOf.originalCaption : reel.caption) && (
+                      <p className="text-xs sm:text-sm text-zinc-200 leading-relaxed line-clamp-2 mb-2 emoji-native">
+                        <RichMentionText
+                          text={(reel.repostOf ? reel.repostOf.originalCaption : reel.caption) || ''}
                           users={Object.values(usersMap)}
                           onMentionClick={onOpenProfile}
                         />

@@ -31,6 +31,7 @@ import { ProfileView } from './components/ProfileView';
 import { PullToRefreshIndicator, usePullToRefresh } from './components/PullToRefresh';
 import { ReelsView } from './components/ReelsView';
 import { ReportModal, ReportTarget } from './components/ReportModal';
+import { RepostModal } from './components/RepostModal';
 import { extractMentionedUsers } from './components/RichMentionText';
 import { SearchView } from './components/SearchView';
 import { StoryViewer } from './components/StoryViewer';
@@ -118,6 +119,62 @@ function sanitizeUserForCache(user: FlostaUser): FlostaUser {
   };
 }
 
+function normalizePostsList(raw: unknown): PostItem[] {
+  if (!raw || typeof raw !== 'object') return [];
+  const entries: Array<[string, unknown]> = Array.isArray(raw)
+    ? raw.map((item, idx) => [String((item as Partial<PostItem> | null)?.id || idx), item])
+    : Object.entries(raw as Record<string, unknown>);
+
+  const result: PostItem[] = [];
+  for (const [key, item] of entries) {
+    if (!item || typeof item !== 'object') continue;
+    const p = item as Partial<PostItem>;
+    const id = typeof p.id === 'string' && p.id ? p.id : key;
+    if (!id || typeof p.userId !== 'string' || !p.userId) continue;
+    result.push({
+      ...p,
+      id,
+      userId: p.userId,
+      type: p.type === 'reel' ? 'reel' : 'post',
+      mediaUrl: typeof p.mediaUrl === 'string' ? p.mediaUrl : '',
+      mediaType:
+        p.mediaType === 'video' || p.mediaType === 'ai_reel' ? p.mediaType : 'image',
+      caption: typeof p.caption === 'string' ? p.caption : '',
+      likes: p.likes && typeof p.likes === 'object' ? p.likes : {},
+      sharesCount: typeof p.sharesCount === 'number' ? p.sharesCount : 0,
+      createdAt: typeof p.createdAt === 'number' ? p.createdAt : 0,
+    } as PostItem);
+  }
+  return result.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+}
+
+function normalizeStoriesList(raw: unknown, now = Date.now()): StoryItem[] {
+  if (!raw || typeof raw !== 'object') return [];
+  const entries: Array<[string, unknown]> = Array.isArray(raw)
+    ? raw.map((item, idx) => [String((item as Partial<StoryItem> | null)?.id || idx), item])
+    : Object.entries(raw as Record<string, unknown>);
+
+  const result: StoryItem[] = [];
+  for (const [key, item] of entries) {
+    if (!item || typeof item !== 'object') continue;
+    const s = item as Partial<StoryItem>;
+    const id = typeof s.id === 'string' && s.id ? s.id : key;
+    if (!id || typeof s.userId !== 'string' || !s.userId) continue;
+    if (typeof s.expiresAt === 'number' && s.expiresAt <= now) continue;
+    result.push({
+      ...s,
+      id,
+      userId: s.userId,
+      mediaUrl: typeof s.mediaUrl === 'string' ? s.mediaUrl : '',
+      mediaType:
+        s.mediaType === 'video' || s.mediaType === 'text' ? s.mediaType : 'image',
+      createdAt: typeof s.createdAt === 'number' ? s.createdAt : 0,
+      expiresAt: typeof s.expiresAt === 'number' ? s.expiresAt : now + 60_000,
+    } as StoryItem);
+  }
+  return result.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+}
+
 function readFeedCache(): WarmFeedCache | null {
   try {
     const raw = localStorage.getItem(FEED_CACHE_KEY);
@@ -126,10 +183,8 @@ function readFeedCache(): WarmFeedCache | null {
     if (!parsed || typeof parsed !== 'object') return null;
     const now = Date.now();
     const users = parsed.users && typeof parsed.users === 'object' ? parsed.users : {};
-    const posts = Array.isArray(parsed.posts) ? parsed.posts : [];
-    const stories = Array.isArray(parsed.stories)
-      ? parsed.stories.filter((s) => s && s.expiresAt > now)
-      : [];
+    const posts = normalizePostsList(parsed.posts);
+    const stories = normalizeStoriesList(parsed.stories, now);
     if (posts.length === 0 && Object.keys(users).length === 0) return null;
     return {
       savedAt: typeof parsed.savedAt === 'number' ? parsed.savedAt : now,
@@ -164,8 +219,8 @@ function getInitialBootData(): {
   stories: StoryItem[];
 } {
   const seed = buildDefaultSeedSnapshot();
-  const seedPosts = Object.values(seed.posts).sort((a, b) => b.createdAt - a.createdAt);
-  const seedStories = Object.values(seed.stories).sort((a, b) => b.createdAt - a.createdAt);
+  const seedPosts = normalizePostsList(seed.posts);
+  const seedStories = normalizeStoriesList(seed.stories);
   const cached = readFeedCache();
   if (!cached) {
     return {
@@ -346,6 +401,7 @@ export default function App() {
   const uploadPreviewUrlsRef = useRef<Record<string, string>>({});
   const [detailPostId, setDetailPostId] = useState<string | null>(null);
   const [focusedReelPostId, setFocusedReelPostId] = useState<string | null>(null);
+  const [repostTargetPost, setRepostTargetPost] = useState<PostItem | null>(null);
   const [startLiveModalOpen, setStartLiveModalOpen] = useState(false);
   const [liveTitle, setLiveTitle] = useState('');
 
@@ -447,8 +503,7 @@ export default function App() {
         }
       }),
       get(ref(db, 'posts')).then((snap) => {
-        const val = (snap.val() || {}) as Record<string, PostItem>;
-        const sorted = Object.values(val).sort((a, b) => b.createdAt - a.createdAt);
+        const sorted = normalizePostsList(snap.val());
         if (sorted.length > 0 || postsSyncedFromCloudRef.current) {
           postsSyncedFromCloudRef.current = true;
           setPosts(sorted);
@@ -456,11 +511,7 @@ export default function App() {
         }
       }),
       get(ref(db, 'stories')).then((snap) => {
-        const now = Date.now();
-        const val = (snap.val() || {}) as Record<string, StoryItem>;
-        const valid = Object.values(val)
-          .filter((s) => s.expiresAt > now)
-          .sort((a, b) => b.createdAt - a.createdAt);
+        const valid = normalizeStoriesList(snap.val(), Date.now());
         if (valid.length > 0 || storiesSyncedFromCloudRef.current) {
           storiesSyncedFromCloudRef.current = true;
           setStories(valid);
@@ -560,8 +611,7 @@ export default function App() {
     });
 
     const unsubPosts = onValue(ref(db, 'posts'), (snap) => {
-      const val = (snap.val() || {}) as Record<string, PostItem>;
-      const sorted = Object.values(val).sort((a, b) => b.createdAt - a.createdAt);
+      const sorted = normalizePostsList(snap.val());
       if (sorted.length > 0) {
         postsSyncedFromCloudRef.current = true;
         setPosts(sorted);
@@ -573,11 +623,7 @@ export default function App() {
     });
 
     const unsubStories = onValue(ref(db, 'stories'), (snap) => {
-      const now = Date.now();
-      const val = (snap.val() || {}) as Record<string, StoryItem>;
-      const valid = Object.values(val)
-        .filter((s) => s.expiresAt > now)
-        .sort((a, b) => b.createdAt - a.createdAt);
+      const valid = normalizeStoriesList(snap.val(), Date.now());
       if (valid.length > 0) {
         storiesSyncedFromCloudRef.current = true;
         setStories(valid);
@@ -626,7 +672,8 @@ export default function App() {
       Boolean(activeCall) ||
       Boolean(commentsPostId) ||
       Boolean(notificationsOpen) ||
-      Boolean(detailPostId)
+      Boolean(detailPostId) ||
+      Boolean(repostTargetPost)
     ) {
       window.dispatchEvent(new CustomEvent('flosta:pause-feed-videos'));
     }
@@ -640,6 +687,7 @@ export default function App() {
     commentsPostId,
     notificationsOpen,
     detailPostId,
+    repostTargetPost,
   ]);
 
   // Hardware Back button / browser popstate LIFO closing for Reels + all modals & views
@@ -672,6 +720,7 @@ export default function App() {
     setInitialStoryFile(null);
   });
   useBackHandler(Boolean(reportTarget), () => setReportTarget(null));
+  useBackHandler(Boolean(repostTargetPost), () => setRepostTargetPost(null));
   useBackHandler(startLiveModalOpen, () => setStartLiveModalOpen(false));
   useBackHandler(Boolean(sharePostTarget), () => {
     reelDownloadAbortRef.current?.abort();
@@ -1086,7 +1135,7 @@ export default function App() {
   );
 
   const feedPosts = useMemo(
-    () => visiblePosts.filter((p) => p.type === 'post'),
+    () => visiblePosts.filter((p) => p && (p.type === 'post' || Boolean(p.repostOf))),
     [visiblePosts]
   );
 
@@ -1387,7 +1436,7 @@ export default function App() {
   };
 
   const ensureAiCatalogPostExists = async (post: PostItem) => {
-    if (!post.isAiCatalog && !post.id.startsWith('ai_reel_')) return;
+    if (!post?.isAiCatalog && !(post?.id || '').startsWith('ai_reel_')) return;
     if (postsById[post.id]) return;
     await update(ref(db, `posts/${post.id}`), {
       id: post.id,
@@ -1734,6 +1783,161 @@ export default function App() {
       targetUserName: author?.fullName,
       targetUsername: author?.username,
       previewText: post.caption,
+    });
+  };
+
+  const handleConfirmRepost = (targetPost: PostItem, rawNote: string) => {
+    if (!currentUser) return;
+    const cleanNote = rawNote.trim();
+    const now = Date.now();
+    const postRef = push(ref(db, 'posts'));
+    const newPostId = postRef.key || `repost_${now}`;
+    const originalUser = mergedUsersMap[targetPost.userId];
+    const rootMeta = targetPost.repostOf
+      ? targetPost.repostOf
+      : {
+          postId: targetPost.id,
+          authorId: targetPost.userId,
+          authorName: originalUser?.fullName || tr('مبدع فلوستا', 'Flosta Creator'),
+          authorUsername: originalUser?.username || 'flosta',
+          authorAvatar: originalUser?.avatar || '',
+          originalCaption: targetPost.caption || '',
+          originalType: targetPost.type === 'reel' ? ('reel' as const) : ('post' as const),
+          originalCreatedAt: targetPost.createdAt || now,
+        };
+
+    const isVideoMedia = targetPost.mediaType === 'video' || targetPost.type === 'reel';
+    const optimisticPost: PostItem = {
+      id: newPostId,
+      userId: currentUser.id,
+      type: isVideoMedia ? 'reel' : 'post',
+      mediaUrl: targetPost.mediaUrl || '',
+      mediaType:
+        targetPost.mediaType === 'ai_reel'
+          ? 'ai_reel'
+          : isVideoMedia
+          ? 'video'
+          : 'image',
+      caption: cleanNote || rootMeta.originalCaption || '',
+      repostOf: rootMeta,
+      ...(cleanNote ? { repostNote: cleanNote } : {}),
+      ...(targetPost.aiReel ? { aiReel: targetPost.aiReel } : {}),
+      ...(targetPost.trimStart !== undefined ? { trimStart: targetPost.trimStart } : {}),
+      ...(targetPost.trimEnd !== undefined ? { trimEnd: targetPost.trimEnd } : {}),
+      ...(targetPost.soundTrack ? { soundTrack: targetPost.soundTrack } : {}),
+      likes: {},
+      sharesCount: 0,
+      repostsCount: 0,
+      createdAt: now,
+    };
+
+    const mentionedFriends = cleanNote
+      ? extractMentionedUsers(cleanNote, usersList).filter(
+          (friend) =>
+            friend &&
+            friend.id !== currentUser.id &&
+            !friend.isOfficial &&
+            !friend.isVirtualFan
+        )
+      : [];
+
+    // 1. Instant UI feedback: close modal, update local feed & counter, and show toast immediately
+    setRepostTargetPost(null);
+    setPosts((prev) => {
+      const updated = prev.map((p) => {
+        if (p.id !== targetPost.id) return p;
+        return {
+          ...p,
+          repostedBy: { ...(p.repostedBy || {}), [currentUser.id]: true },
+          repostsCount: Math.max(1, (p.repostsCount || 0) + 1),
+        };
+      });
+      return [optimisticPost, ...updated.filter((p) => p.id !== newPostId)];
+    });
+
+    showToast(
+      mentionedFriends.length > 0
+        ? tr(
+            `تمت إعادة النشر وإرسال إشعار منشن إلى ${mentionedFriends.length} من أصدقائك`,
+            `Reposted & notified ${mentionedFriends.length} mentioned friend(s)`
+          )
+        : tr('تمت إعادة النشر بنجاح على حسابك', 'Reposted to your feed!')
+    );
+
+    // 2. Sync to Firebase RTDB & dispatch all notifications in parallel in the background
+    const notificationTasks: Promise<unknown>[] = [];
+
+    if (
+      targetPost.userId &&
+      targetPost.userId !== currentUser.id &&
+      !AI_REEL_CREATORS[targetPost.userId]
+    ) {
+      notificationTasks.push(
+        sendPushNotification({
+          recipientId: targetPost.userId,
+          sender: currentUser,
+          type: 'repost',
+          title: tr(
+            `أعاد ${currentUser.fullName} نشر ${isVideoMedia ? 'الريلز' : 'منشورك'}`,
+            `${currentUser.fullName} reposted your ${isVideoMedia ? 'reel' : 'post'}`
+          ),
+          body: cleanNote || rootMeta.originalCaption || tr('إعادة نشر جديدة', 'New repost'),
+          targetId: newPostId,
+        })
+      );
+    }
+
+    if (
+      rootMeta.authorId &&
+      rootMeta.authorId !== targetPost.userId &&
+      rootMeta.authorId !== currentUser.id &&
+      !AI_REEL_CREATORS[rootMeta.authorId]
+    ) {
+      notificationTasks.push(
+        sendPushNotification({
+          recipientId: rootMeta.authorId,
+          sender: currentUser,
+          type: 'repost',
+          title: tr(
+            `أعاد ${currentUser.fullName} نشر ${isVideoMedia ? 'الريلز' : 'منشورك'}`,
+            `${currentUser.fullName} reposted your ${isVideoMedia ? 'reel' : 'post'}`
+          ),
+          body: cleanNote || rootMeta.originalCaption || tr('إعادة نشر جديدة', 'New repost'),
+          targetId: newPostId,
+        })
+      );
+    }
+
+    for (const friend of mentionedFriends) {
+      notificationTasks.push(
+        sendPushNotification({
+          recipientId: friend.id,
+          sender: currentUser,
+          type: 'mention',
+          title: tr(
+            `أشار إليك ${currentUser.fullName} في إعادة نشر`,
+            `${currentUser.fullName} mentioned you in a repost`
+          ),
+          body: cleanNote,
+          targetId: newPostId,
+        })
+      );
+    }
+
+    void Promise.allSettled([
+      set(postRef, JSON.parse(JSON.stringify(optimisticPost))),
+      update(ref(db, `posts/${targetPost.id}/repostedBy`), {
+        [currentUser.id]: true,
+      }),
+      runTransaction(ref(db, `posts/${targetPost.id}/repostsCount`), (cnt) =>
+        Math.max(1, (cnt || 0) + 1)
+      ),
+      ...notificationTasks,
+    ]).then(([createResult]) => {
+      if (createResult.status === 'rejected') {
+        setPosts((prev) => prev.filter((p) => p.id !== newPostId));
+        showToast(tr('تعذر حفظ إعادة النشر، حاول مرة أخرى', 'Failed to save repost, please try again'));
+      }
     });
   };
 
@@ -2096,10 +2300,17 @@ export default function App() {
       } else {
         showToast('انتهى هذا البث المباشر');
       }
-    } else if ((notif.type === 'like' || notif.type === 'comment') && notif.targetId) {
+    } else if (
+      (notif.type === 'like' || notif.type === 'comment' || notif.type === 'repost') &&
+      notif.targetId
+    ) {
       const targetPost = visiblePosts.find((p) => p.id === notif.targetId);
       if (targetPost) {
-        openPostInReels(targetPost);
+        if (notif.type === 'repost' && targetPost.type === 'post') {
+          setDetailPostId(targetPost.id);
+        } else {
+          openPostInReels(targetPost);
+        }
       } else {
         setDetailPostId(notif.targetId);
       }
@@ -2380,9 +2591,8 @@ export default function App() {
 
         if (isReel) {
           const allPostsSnap = await get(ref(db, 'posts'));
-          const allPostsObj = (allPostsSnap.val() || {}) as Record<string, PostItem>;
-          const allReelsList = Object.values(allPostsObj).filter(
-            (p) => p.type === 'reel' && !p.isAiCatalog && !p.id.startsWith('ai_reel_')
+          const allReelsList = normalizePostsList(allPostsSnap.val()).filter(
+            (p) => p.type === 'reel' && !p.isAiCatalog && !(p.id || '').startsWith('ai_reel_')
           );
           const totalReelsCount = allReelsList.length;
 
@@ -2527,9 +2737,8 @@ export default function App() {
       const postId = postRef.key || `ai_user_reel_${now}`;
 
       const allPostsSnap = await get(ref(db, 'posts'));
-      const allPostsObj = (allPostsSnap.val() || {}) as Record<string, PostItem>;
-      const allReelsList = Object.values(allPostsObj).filter(
-        (p) => p.type === 'reel' && !p.isAiCatalog && !p.id.startsWith('ai_reel_')
+      const allReelsList = normalizePostsList(allPostsSnap.val()).filter(
+        (p) => p.type === 'reel' && !p.isAiCatalog && !(p.id || '').startsWith('ai_reel_')
       );
       const totalReelsCount = allReelsList.length;
 
@@ -3182,6 +3391,7 @@ export default function App() {
                         onReportPost={handleReportPost}
                         onDeletePost={handleDeletePost}
                         onRecordView={handleRecordVideoView}
+                        onRepostPost={setRepostTargetPost}
                         onBlockUser={handleToggleBlockUser}
                         onOpenStory={handleOpenUserStory}
                         onOpenReels={openPostInReels}
@@ -3246,6 +3456,7 @@ export default function App() {
               onOpenReport={setReportTarget}
               onDeleteReel={handleDeletePost}
               onRecordView={handleRecordVideoView}
+              onRepostReel={setRepostTargetPost}
               onRefresh={() => refreshFeedAndAccountData('reels')}
               onUseSound={(sound, targetKind) => {
                 setInitialSoundDraft(sound);
@@ -4057,6 +4268,7 @@ export default function App() {
               onReportPost={handleReportPost}
               onDeletePost={handleDeletePost}
               onRecordView={handleRecordVideoView}
+              onRepostPost={setRepostTargetPost}
               onBlockUser={handleToggleBlockUser}
               onOpenStory={handleOpenUserStory}
               onOpenReels={openPostInReels}
@@ -4068,6 +4280,18 @@ export default function App() {
             />
           </div>
         </div>
+      )}
+
+      {/* Repost Modal (with note & friend @mentions) */}
+      {repostTargetPost && currentUser && (
+        <RepostModal
+          post={repostTargetPost}
+          originalAuthor={mergedUsersMap[repostTargetPost.userId]}
+          currentUser={currentUser}
+          users={usersList}
+          onConfirmRepost={handleConfirmRepost}
+          onClose={() => setRepostTargetPost(null)}
+        />
       )}
 
       {/* Add Account Modal */}
