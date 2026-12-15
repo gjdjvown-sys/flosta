@@ -571,7 +571,7 @@ export default function App() {
     const now = Date.now();
     mainScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
     if (homeRefreshingRef.current) return;
-    if (now - lastHomeSmartRefreshAtRef.current < 2000) return;
+    if (now - lastHomeSmartRefreshAtRef.current < 1000) return;
 
     homeRefreshingRef.current = true;
     lastHomeSmartRefreshAtRef.current = now;
@@ -581,7 +581,7 @@ export default function App() {
     try {
       await Promise.allSettled([
         refreshFeedAndAccountData('home'),
-        new Promise<void>((resolve) => window.setTimeout(resolve, 450)),
+        new Promise<void>((resolve) => window.setTimeout(resolve, 400)),
       ]);
     } finally {
       homeRefreshingRef.current = false;
@@ -591,20 +591,12 @@ export default function App() {
 
   const handleHomeNavClick = () => {
     const now = Date.now();
+    lastHomeTapAtRef.current = now;
     if (activeTab !== 'home') {
-      lastHomeTapAtRef.current = now;
       navigateToScreen('home', null);
-      return;
     }
-
-    const isDoubleTap = now - lastHomeTapAtRef.current <= 420;
-    if (isDoubleTap) {
-      lastHomeTapAtRef.current = 0;
-      void triggerSmartHomeRefresh();
-    } else {
-      lastHomeTapAtRef.current = now;
-      mainScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
-    }
+    mainScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+    void triggerSmartHomeRefresh();
   };
 
   const refreshDeviceToken = (uid: string, token?: string) => {
@@ -808,19 +800,6 @@ export default function App() {
     setActiveTab('home');
     setViewedProfileId(null);
   });
-  useBackHandler(
-    Boolean(activeUid) && activeTab === 'reels' && !reelsBackRefreshed,
-    () => {
-      setReelsBackRefreshed(true);
-      window.dispatchEvent(new CustomEvent('flosta:reels-refresh'));
-      showToast(
-        tr(
-          'تم تحديث الريلز · اضغط رجوع مرة أخرى للعودة للرئيسية',
-          'Reels refreshed · Press back again to return Home'
-        )
-      );
-    }
-  );
   useBackHandler(chatOpen, () => setChatOpen(false));
   useBackHandler(Boolean(storyViewerState), () => setStoryViewerState(null));
   useBackHandler(Boolean(commentsPostId), () => setCommentsPostId(null));
@@ -3080,10 +3059,8 @@ export default function App() {
         <div className="space-y-6">
           <button
             type="button"
-            onClick={() => {
-              navigateToScreen('home', null);
-            }}
-            className="flex items-center gap-2.5 px-3 py-2 text-zinc-900 dark:text-white"
+            onClick={handleHomeNavClick}
+            className="flex items-center gap-2.5 px-3 py-2 text-zinc-900 dark:text-white cursor-pointer active:opacity-75 transition-opacity"
           >
             <FlostaBrandMark className="w-7 h-7" />
             <span className="text-xl font-display font-bold tracking-tight">
@@ -3110,16 +3087,19 @@ export default function App() {
                     handleHomeNavClick();
                     return;
                   }
-                  if (activeTab === item.id && (item.id !== 'profile' || !viewedProfileId)) {
-                    if (item.id === 'reels') {
+                  if (item.id === 'reels') {
+                    if (activeTab === 'reels') {
                       window.dispatchEvent(new CustomEvent('flosta:reels-refresh'));
                     } else {
-                      mainScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+                      void refreshFeedAndAccountData('reels');
+                      navigateToScreen('reels', null);
+                      window.dispatchEvent(new CustomEvent('flosta:reels-refresh'));
                     }
                     return;
                   }
-                  if (item.id === 'reels') {
-                    void refreshFeedAndAccountData('reels');
+                  if (activeTab === item.id && (item.id !== 'profile' || !viewedProfileId)) {
+                    mainScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+                    return;
                   }
                   navigateToScreen(item.id as NavTab, null);
                 }}
@@ -3259,12 +3239,16 @@ export default function App() {
         {/* Mobile Top Bar (Instagram Style, Pinned Top) */}
         {activeTab === 'home' && (
           <header className="lg:hidden shrink-0 z-30 h-14 px-3.5 bg-white/95 dark:bg-black/95 backdrop-blur-md border-b border-zinc-200 dark:border-zinc-900 flex items-center justify-between">
-            <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleHomeNavClick}
+              className="flex items-center gap-2 cursor-pointer active:opacity-75 transition-opacity"
+            >
               <FlostaBrandMark className="w-6 h-6 text-zinc-900 dark:text-white" />
               <span className="text-lg font-display font-bold text-zinc-900 dark:text-white">
                 {tr('فلوستا', 'Flosta')}
               </span>
-            </div>
+            </button>
 
             <div className="flex items-center gap-1">
               <button
@@ -3410,33 +3394,9 @@ export default function App() {
         {/* Tab Views */}
         <AppPullToRefreshMain
           scrollRef={mainScrollRef}
-          enabled={Boolean(
-            currentUser &&
-              !chatOpen &&
-              !storyViewerState &&
-              !activeLive &&
-              !activeCall &&
-              !createOpen &&
-              !walletOpen &&
-              !adminRoomOpen &&
-              !supportOpen &&
-              !notificationsOpen &&
-              !commentsPostId &&
-              !detailPostId &&
-              !reportTarget &&
-              !startLiveModalOpen &&
-              !sharePostTarget &&
-              !addAccountOpen &&
-              !reportDecisionModal &&
-              !incomingBattleInvite &&
-              (activeTab === 'profile' || activeTab === 'search')
-          )}
+          enabled={false}
           activeTab={activeTab}
-          onRefresh={() =>
-            refreshFeedAndAccountData(
-              activeTab === 'profile' ? 'profile' : activeTab === 'search' ? 'search' : 'home'
-            )
-          }
+          onRefresh={() => {}}
         >
           {activeTab === 'home' && (
             <div className="max-w-[540px] mx-auto w-full">
