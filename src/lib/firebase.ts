@@ -46,7 +46,7 @@ export function getTodayDayKey(ts = Date.now()): string {
 export { ref, set, get, push, update, remove, onValue, onChildAdded, runTransaction };
 
 export function getChatId(userIdA: string, userIdB: string): string {
-  return [userIdA, userIdB].sort().join('__');
+  return [String(userIdA || '').trim(), String(userIdB || '').trim()].sort().join('__');
 }
 
 export function normalizeUsername(raw: string): string {

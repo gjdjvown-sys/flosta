@@ -279,6 +279,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const noteAudioRef = useRef<HTMLAudioElement | null>(null);
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [optimisticMsgs, setOptimisticMsgs] = useState<Array<{ path: string; msg: ChatMessage }>>([]);
+  const [sendingMsgIds, setSendingMsgIds] = useState<Record<string, boolean>>({});
+  const [failedMsgIds, setFailedMsgIds] = useState<Record<string, boolean>>({});
   const [text, setText] = useState('');
   const [sendError, setSendError] = useState('');
   const [uploadingMedia, setUploadingMedia] = useState(false);
@@ -394,7 +397,13 @@ export const ChatView: React.FC<ChatViewProps> = ({
   ): { isRequest: boolean; lastAt: number; lastPreview: string } => {
     const chatId = getChatId(currentUser.id, other.id);
     const thread = chatsMap[chatId];
-    const msgs = thread?.messages ? Object.values(thread.messages) : [];
+    const msgs = thread?.messages
+      ? Object.entries(thread.messages).map(([key, m]) => ({
+          ...m,
+          id: m?.id || key,
+          createdAt: m?.createdAt || 0,
+        }))
+      : [];
     const visibleMsgs = msgs
       .filter((m) => !m.deletedFor?.[currentUser.id])
       .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
@@ -588,7 +597,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
       tasks.push(
         get(ref(db, `${threadBasePath}/messages`)).then((snap) => {
           const val = (snap.val() || {}) as Record<string, ChatMessage>;
-          const sorted = Object.values(val)
+          const sorted = Object.entries(val)
+            .map(([key, m]) => ({ ...m, id: m?.id || key, createdAt: m?.createdAt || 0 }))
             .filter((m) => !m.deletedFor?.[currentUser.id])
             .sort((a, b) => a.createdAt - b.createdAt);
           setMessages(sorted);
@@ -642,10 +652,15 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
     const unsubMsgs = onValue(ref(db, `${threadBasePath}/messages`), (snap) => {
       const val = (snap.val() || {}) as Record<string, ChatMessage>;
-      const sorted = Object.values(val)
+      const sorted = Object.entries(val)
+        .map(([key, m]) => ({ ...m, id: m?.id || key, createdAt: m?.createdAt || 0 }))
         .filter((m) => !m.deletedFor?.[currentUser.id])
         .sort((a, b) => a.createdAt - b.createdAt);
       setMessages(sorted);
+      const confirmedIds = new Set(sorted.map((m) => m.id));
+      setOptimisticMsgs((prev) =>
+        prev.filter((item) => item.path !== threadBasePath || !confirmedIds.has(item.msg.id))
+      );
       window.setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: 'smooth' }), 60);
     });
 
@@ -675,30 +690,64 @@ export const ChatView: React.FC<ChatViewProps> = ({
     };
   }, [threadBasePath, currentUser.id]);
 
+  const displayedMessages = useMemo(() => {
+    if (!threadBasePath) return messages;
+    const existingIds = new Set(messages.map((m) => m.id));
+    const pendingForThread = optimisticMsgs
+      .filter((item) => item.path === threadBasePath && !existingIds.has(item.msg.id))
+      .map((item) => item.msg);
+    if (pendingForThread.length === 0) return messages;
+    return [...messages, ...pendingForThread].sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+  }, [messages, optimisticMsgs, threadBasePath]);
+
   // Mark active conversation as read immediately on open / incoming message,
   // EXCEPT for pending Message Requests (do NOT send read receipt until accepted!)
   useEffect(() => {
     if (!threadBasePath || isViewingDmRequest || isViewingGroupRequest) return;
 
-    const latestIncoming = messages
-      .filter((m) => m.senderId !== currentUser.id && !m.isSystemAlert)
-      .reduce((max, m) => Math.max(max, m.createdAt || 0), 0);
+    const markVisibleMessagesAsRead = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
 
-    const existingLastRead =
-      activeTarget?.kind === 'dm'
-        ? chatsMap[getChatId(currentUser.id, activeTarget.id)]?.lastReadAt?.[currentUser.id] || 0
-        : activeGroup?.lastReadAt?.[currentUser.id] || 0;
+      const incoming = messages.filter((m) => m.senderId !== currentUser.id && !m.isSystemAlert);
+      const latestIncoming = incoming.reduce((max, m) => Math.max(max, m.createdAt || 0), 0);
 
-    if (latestIncoming > existingLastRead || existingLastRead === 0) {
-      update(ref(db, `${threadBasePath}/lastReadAt`), {
-        [currentUser.id]: Math.max(Date.now(), latestIncoming),
-      }).catch(() => undefined);
-    }
+      const existingLastRead =
+        activeTarget?.kind === 'dm'
+          ? chatsMap[getChatId(currentUser.id, activeTarget.id)]?.lastReadAt?.[currentUser.id] || 0
+          : activeGroup?.lastReadAt?.[currentUser.id] || 0;
+
+      const unreadIncoming = incoming.filter(
+        (m) => m.seen !== true || !m.readBy?.[currentUser.id] || !m.viewedBy?.[currentUser.id]
+      );
+
+      if (unreadIncoming.length > 0 || latestIncoming > existingLastRead || existingLastRead === 0) {
+        const now = Date.now();
+        const updates: Record<string, unknown> = {
+          [`lastReadAt/${currentUser.id}`]: Math.max(now, latestIncoming),
+        };
+        unreadIncoming.forEach((m) => {
+          updates[`messages/${m.id}/seen`] = true;
+          updates[`messages/${m.id}/seenAt`] = m.seenAt || now;
+          updates[`messages/${m.id}/readBy/${currentUser.id}`] = true;
+          updates[`messages/${m.id}/viewedBy/${currentUser.id}`] = true;
+        });
+        update(ref(db, threadBasePath), updates).catch(() => undefined);
+      }
+    };
+
+    markVisibleMessagesAsRead();
+    const handleVisibilityOrFocus = () => markVisibleMessagesAsRead();
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    return () => {
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+    };
   }, [
     threadBasePath,
     activeTarget?.kind,
     activeTarget?.id,
-    messages.length,
+    messages,
     isViewingDmRequest,
     isViewingGroupRequest,
     currentUser.id,
@@ -768,28 +817,95 @@ export const ChatView: React.FC<ChatViewProps> = ({
     };
   }, [activeViewOnceMsg, threadBasePath, currentUser.id, currentUser.username]);
 
-  const sendMessageToDb = async (payload: Partial<ChatMessage>): Promise<boolean> => {
+  const sendMessageToDb = async (
+    payload: Partial<ChatMessage>,
+    retryMsgId?: string
+  ): Promise<boolean> => {
     if (!threadBasePath || !activeTarget) return false;
     if (activeTarget.kind === 'dm' && (!partner || isPartnerBlocked)) return false;
 
+    const targetPath = threadBasePath;
     setSendError('');
-    try {
-      const msgRef = push(ref(db, `${threadBasePath}/messages`));
-      const msg: ChatMessage = {
-        id: msgRef.key || String(Date.now()),
-        senderId: currentUser.id,
-        createdAt: Date.now(),
-        ...payload,
-      };
-      await set(msgRef, msg);
-      update(ref(db, `${threadBasePath}/lastReadAt`), {
-        [currentUser.id]: Date.now(),
-      }).catch(() => undefined);
 
-      // Sending a reply automatically accepts any pending DM request for sender
+    const msgRef = retryMsgId
+      ? ref(db, `${targetPath}/messages/${retryMsgId}`)
+      : push(ref(db, `${targetPath}/messages`));
+    const msgId = retryMsgId || msgRef.key || `${currentUser.id}_${Date.now()}`;
+    const now = Date.now();
+
+    const cleanPayloadEntries = Object.entries(payload).filter(
+      ([key, value]) => key !== 'localStatus' && value !== undefined
+    );
+    const cleanPayload = Object.fromEntries(cleanPayloadEntries) as Partial<ChatMessage>;
+
+    const dbMessage: ChatMessage = {
+      id: msgId,
+      senderId: currentUser.id,
+      createdAt: now,
+      seen: false,
+      readBy: { [currentUser.id]: true },
+      ...cleanPayload,
+    };
+
+    const optimisticMessage: ChatMessage = {
+      ...dbMessage,
+      localStatus: 'sending',
+    };
+
+    setFailedMsgIds((prev) => {
+      if (!prev[msgId]) return prev;
+      const next = { ...prev };
+      delete next[msgId];
+      return next;
+    });
+    setSendingMsgIds((prev) => ({ ...prev, [msgId]: true }));
+    setOptimisticMsgs((prev) => {
+      const filtered = prev.filter((item) => item.msg.id !== msgId);
+      return [...filtered, { path: targetPath, msg: optimisticMessage }];
+    });
+    window.requestAnimationFrame(() => bottomRef.current?.scrollIntoView({ behavior: 'smooth' }));
+
+    const previewText = payload.viewOnce
+      ? payload.mediaType === 'video'
+        ? 'فيديو للعرض لمرة واحدة'
+        : 'صورة للعرض لمرة واحدة'
+      : payload.text?.trim()
+      ? payload.text.trim()
+      : payload.videoUrl
+      ? 'أرسل لك مقطع فيديو'
+      : payload.imageUrl
+      ? 'أرسل لك صورة'
+      : payload.audioUrl
+      ? 'أرسل لك رسالة صوتية'
+      : 'رسالة جديدة';
+
+    try {
+      await set(msgRef, dbMessage);
+
+      // Immediately transition status from "جاري الإرسال" to "تم الإرسال" once saved in DB
+      setSendingMsgIds((prev) => {
+        if (!prev[msgId]) return prev;
+        const next = { ...prev };
+        delete next[msgId];
+        return next;
+      });
+      setOptimisticMsgs((prev) =>
+        prev.map((item) =>
+          item.msg.id === msgId ? { ...item, msg: { ...item.msg, localStatus: 'sent' } } : item
+        )
+      );
+
       if (activeTarget.kind === 'dm' && partner) {
-        await update(ref(db, `${threadBasePath}/acceptedBy`), {
-          [currentUser.id]: true,
+        const conversationId = getChatId(currentUser.id, partner.id);
+        await update(ref(db, `chats/${conversationId}`), {
+          conversationId,
+          [`participants/${currentUser.id}`]: true,
+          [`participants/${partner.id}`]: true,
+          [`acceptedBy/${currentUser.id}`]: true,
+          [`lastReadAt/${currentUser.id}`]: now,
+          lastMessageText: previewText,
+          lastMessageAt: now,
+          lastSenderId: currentUser.id,
         }).catch(() => undefined);
 
         if (!partner.isOfficial) {
@@ -798,21 +914,18 @@ export const ChatView: React.FC<ChatViewProps> = ({
             sender: currentUser,
             type: 'message',
             title: `رسالة جديدة من ${currentUser.fullName}`,
-            body: payload.viewOnce
-              ? payload.mediaType === 'video'
-                ? 'أرسل لك فيديو للعرض لمرة واحدة'
-                : 'أرسل لك صورة للعرض لمرة واحدة'
-              : payload.text
-              ? payload.text
-              : payload.videoUrl
-              ? 'أرسل لك مقطع فيديو'
-              : payload.imageUrl
-              ? 'أرسل لك صورة'
-              : 'أرسل لك رسالة صوتية',
+            body: previewText,
             targetId: currentUser.id,
           }).catch(() => undefined);
         }
       } else if (activeTarget.kind === 'group' && activeGroup) {
+        await update(ref(db, `groups/${activeGroup.id}`), {
+          [`lastReadAt/${currentUser.id}`]: now,
+          lastMessageText: previewText,
+          lastMessageAt: now,
+          lastSenderId: currentUser.id,
+        }).catch(() => undefined);
+
         const activeMembers = Object.keys(activeGroup.members || {}).filter(
           (uid) => uid !== currentUser.id && activeGroup.members[uid]?.status === 'active'
         );
@@ -834,9 +947,39 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
       return true;
     } catch {
+      setSendingMsgIds((prev) => {
+        if (!prev[msgId]) return prev;
+        const next = { ...prev };
+        delete next[msgId];
+        return next;
+      });
+      setFailedMsgIds((prev) => ({ ...prev, [msgId]: true }));
+      setOptimisticMsgs((prev) =>
+        prev.map((item) =>
+          item.msg.id === msgId ? { ...item, msg: { ...item.msg, localStatus: 'failed' } } : item
+        )
+      );
       setSendError('تعذر إرسال الرسالة الآن، تحقق من الاتصال.');
       return false;
     }
+  };
+
+  const handleRetryMessage = async (msg: ChatMessage) => {
+    if (!msg) return;
+    await sendMessageToDb(
+      {
+        ...(msg.text ? { text: msg.text } : {}),
+        ...(msg.imageUrl ? { imageUrl: msg.imageUrl } : {}),
+        ...(msg.videoUrl ? { videoUrl: msg.videoUrl } : {}),
+        ...(msg.audioUrl ? { audioUrl: msg.audioUrl } : {}),
+        ...(msg.audioDuration ? { audioDuration: msg.audioDuration } : {}),
+        ...(msg.mediaType ? { mediaType: msg.mediaType } : {}),
+        ...(msg.viewOnce ? { viewOnce: true, viewOnceConsumed: Boolean(msg.viewOnceConsumed) } : {}),
+        ...(msg.sharedPost ? { sharedPost: msg.sharedPost } : {}),
+        ...(msg.storyReply ? { storyReply: msg.storyReply } : {}),
+      },
+      msg.id
+    );
   };
 
   const handleSendText = async (e?: React.FormEvent, forceImage = false) => {
@@ -847,7 +990,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
     const sent = await sendMessageToDb({ text: trimmed });
     if (!sent) {
-      setText(trimmed);
       return;
     }
 
@@ -1296,15 +1438,24 @@ export const ChatView: React.FC<ChatViewProps> = ({
       const msgRef = push(ref(db, `chats/${chatId}/messages`));
       const now = Date.now();
       const noteSnippet = targetNote.text || (targetNote.soundTrack ? `🎵 ${targetNote.soundTrack.title}` : 'ملاحظتك');
+      const replyBody = `رداً على ملاحظتك («${noteSnippet}»): ${replyClean.trim()}`;
       await set(msgRef, {
         id: msgRef.key || String(now),
         senderId: currentUser.id,
-        text: `رداً على ملاحظتك («${noteSnippet}»): ${replyClean.trim()}`,
+        text: replyBody,
         createdAt: now,
+        seen: false,
+        readBy: { [currentUser.id]: true },
       });
       await update(ref(db, `chats/${chatId}`), {
+        conversationId: chatId,
+        [`participants/${currentUser.id}`]: true,
+        [`participants/${targetNote.userId}`]: true,
         [`acceptedBy/${currentUser.id}`]: true,
         [`lastReadAt/${currentUser.id}`]: now,
+        lastMessageText: replyBody,
+        lastMessageAt: now,
+        lastSenderId: currentUser.id,
       });
       if (targetUser && !targetUser.isOfficial) {
         sendPushNotification({
@@ -2605,7 +2756,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 topOffsetClass="top-16"
               />
               <div ref={threadScrollRef} className="relative z-10 flex-1 overflow-y-auto p-4 space-y-3">
-                {messages.length === 0 && (
+                {displayedMessages.length === 0 && (
                   <div className="py-16 text-center max-w-xs mx-auto space-y-2">
                     <Avatar
                       src={activeGroup ? activeGroup.avatar : partner?.avatar}
@@ -2626,7 +2777,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   </div>
                 )}
 
-                {messages.map((msg) => {
+                {displayedMessages.map((msg) => {
                   if (msg.isSystemAlert) {
                     return (
                       <div key={msg.id} className="flex justify-center">
@@ -2641,6 +2792,27 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   const isSelected = Boolean(selectedIds[msg.id]);
                   const msgReactions = Object.values(msg.reactions || {});
                   const senderObj = usersMap[msg.senderId];
+                  const isFailed = Boolean(failedMsgIds[msg.id] || msg.localStatus === 'failed');
+                  const isSending = !isFailed && Boolean(sendingMsgIds[msg.id] || msg.localStatus === 'sending');
+                  const partnerLastReadAt =
+                    activeTarget?.kind === 'dm' && partnerId
+                      ? chatsMap[getChatId(currentUser.id, partnerId)]?.lastReadAt?.[partnerId] || 0
+                      : 0;
+                  const isSeen =
+                    isMine &&
+                    !isSending &&
+                    !isFailed &&
+                    (msg.seen === true ||
+                      (activeTarget?.kind === 'dm' && partnerId
+                        ? Boolean(
+                            msg.readBy?.[partnerId] ||
+                              msg.viewedBy?.[partnerId] ||
+                              (msg.seen !== false &&
+                                partnerLastReadAt > 0 &&
+                                partnerLastReadAt >= (msg.createdAt || 0))
+                          )
+                        : Object.entries(msg.readBy || {}).some(([uid, val]) => uid !== currentUser.id && Boolean(val)) ||
+                          Object.entries(msg.viewedBy || {}).some(([uid, val]) => uid !== currentUser.id && Boolean(val))));
 
                   return (
                     <div
@@ -2900,6 +3072,43 @@ export const ChatView: React.FC<ChatViewProps> = ({
                             {msgReactions.length > 1 && (
                               <span className="text-[10px] font-mono-num text-zinc-400">
                                 {msgReactions.length}
+                              </span>
+                            )}
+                          </div>
+                        )}
+
+                        {isMine && (
+                          <div className="mt-1 px-1 flex items-center justify-start gap-1 text-[10px] font-medium">
+                            {isFailed ? (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleRetryMessage(msg);
+                                }}
+                                className="inline-flex items-center gap-1 text-rose-400 hover:text-rose-300"
+                              >
+                                <span>تعذر الإرسال · اضغط لإعادة المحاولة</span>
+                              </button>
+                            ) : isSending ? (
+                              <span className="inline-flex items-center gap-1 text-zinc-400">
+                                <span className="w-1.5 h-1.5 rounded-full bg-zinc-400 animate-pulse" />
+                                <span>جاري الإرسال</span>
+                              </span>
+                            ) : isSeen ? (
+                              <span className="inline-flex items-center gap-1 text-sky-400">
+                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" className="w-3 h-3">
+                                  <path strokeLinecap="round" strokeLinejoin="round" d="M2 13l4 4L15 7" />
+                                  <path strokeLinecap="round" strokeLinejoin="round" d="M9 13l4 4L22 7" />
+                                </svg>
+                                <span>تمت المشاهدة</span>
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 text-zinc-400">
+                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" className="w-3 h-3">
+                                  <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
+                                </svg>
+                                <span>تم الإرسال</span>
                               </span>
                             )}
                           </div>

@@ -24,7 +24,7 @@ function hasScrolledVerticalAncestor(
   if (!(target instanceof Element)) return false;
   let el: HTMLElement | null = target instanceof HTMLElement ? target : target.parentElement;
   while (el && el !== boundary && el !== document.body && el !== document.documentElement) {
-    if (el.scrollTop > 2) {
+    if (el.scrollTop > 0) {
       const style = window.getComputedStyle(el);
       if (style.overflowY === 'auto' || style.overflowY === 'scroll') {
         return true;
@@ -38,7 +38,7 @@ function hasScrolledVerticalAncestor(
 export function usePullToRefresh({
   containerRef,
   enabled = true,
-  threshold = 62,
+  threshold = 80,
   onRefresh,
   attachKey,
 }: UsePullToRefreshOptions) {
@@ -80,14 +80,16 @@ export function usePullToRefresh({
 
     const isAtTop = () => {
       if (targetEl) {
-        return targetEl.scrollTop <= 0.5;
+        return targetEl.scrollTop <= 0;
       }
-      return (window.scrollY || document.documentElement.scrollTop || 0) <= 0.5;
+      return (window.scrollY || document.documentElement.scrollTop || 0) <= 0;
     };
 
-    const resetGesture = () => {
-      eligible = false;
-      directionLocked = 'none';
+    const resetGesture = (permanentlyCancel = true) => {
+      if (permanentlyCancel) {
+        eligible = false;
+        directionLocked = 'none';
+      }
       if (!refreshingRef.current) {
         pullDistanceRef.current = 0;
         setPullDistance(0);
@@ -96,14 +98,20 @@ export function usePullToRefresh({
 
     const handleTouchStart = (e: Event) => {
       const te = e as TouchEvent;
-      if (refreshingRef.current || te.touches.length !== 1) return;
-      if (isIgnoredGestureTarget(te.target)) return;
-      if (!isAtTop()) {
+      if (refreshingRef.current || te.touches.length !== 1) {
         eligible = false;
         return;
       }
-      if (hasScrolledVerticalAncestor(te.target, targetEl)) {
+      if (isIgnoredGestureTarget(te.target)) {
         eligible = false;
+        return;
+      }
+      // Strictly require scrollTop <= 0 at touchstart AND no scrolled nested container
+      if (!isAtTop() || hasScrolledVerticalAncestor(te.target, targetEl)) {
+        eligible = false;
+        directionLocked = 'none';
+        pullDistanceRef.current = 0;
+        setPullDistance(0);
         return;
       }
       startX = te.touches[0].clientX;
@@ -116,7 +124,13 @@ export function usePullToRefresh({
       const te = e as TouchEvent;
       if (!eligible || refreshingRef.current) return;
       if (te.touches.length !== 1) {
-        resetGesture();
+        resetGesture(true);
+        return;
+      }
+
+      // If user scrolled down or scrollTop is no longer <= 0, immediately abort PTR and allow natural scrolling
+      if (!isAtTop() || hasScrolledVerticalAncestor(te.target, targetEl)) {
+        resetGesture(true);
         return;
       }
 
@@ -124,10 +138,10 @@ export function usePullToRefresh({
       const dy = te.touches[0].clientY - startY;
 
       if (directionLocked === 'none') {
-        if (Math.abs(dx) < 6 && Math.abs(dy) < 6) return;
-        if (Math.abs(dx) > Math.abs(dy) || dy <= 0 || !isAtTop()) {
+        if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+        if (Math.abs(dx) > Math.abs(dy) * 0.9 || dy <= 0 || !isAtTop()) {
           directionLocked = 'horizontal';
-          resetGesture();
+          resetGesture(true);
           return;
         }
         directionLocked = 'vertical';
@@ -135,26 +149,29 @@ export function usePullToRefresh({
 
       if (directionLocked === 'vertical') {
         if (dy <= 0 || !isAtTop()) {
-          pullDistanceRef.current = 0;
-          setPullDistance(0);
+          resetGesture(true);
           return;
         }
-        const damped = Math.min(96, Math.round(Math.pow(dy, 0.82) * 1.45));
-        if (damped > 4 && te.cancelable) {
+        const rawPull = Math.min(130, Math.round(dy));
+        if (rawPull > 8 && te.cancelable) {
           te.preventDefault();
         }
-        pullDistanceRef.current = damped;
-        setPullDistance(damped);
+        pullDistanceRef.current = rawPull;
+        setPullDistance(rawPull);
       }
     };
 
     const handleTouchEnd = async () => {
-      if (!eligible) return;
+      if (!eligible) {
+        resetGesture(true);
+        return;
+      }
       const finalDistance = pullDistanceRef.current;
+      const stillAtTop = isAtTop();
       eligible = false;
       directionLocked = 'none';
 
-      if (finalDistance >= threshold && !refreshingRef.current) {
+      if (stillAtTop && finalDistance > threshold && !refreshingRef.current) {
         refreshingRef.current = true;
         setRefreshing(true);
         pullDistanceRef.current = threshold;
@@ -181,23 +198,25 @@ export function usePullToRefresh({
       }
     };
 
+    const handleTouchCancel = () => resetGesture(true);
+
     listenerTarget.addEventListener('touchstart', handleTouchStart, { passive: true });
     listenerTarget.addEventListener('touchmove', handleTouchMove, { passive: false });
     listenerTarget.addEventListener('touchend', handleTouchEnd, { passive: true });
-    listenerTarget.addEventListener('touchcancel', resetGesture, { passive: true });
+    listenerTarget.addEventListener('touchcancel', handleTouchCancel, { passive: true });
 
     return () => {
       listenerTarget.removeEventListener('touchstart', handleTouchStart);
       listenerTarget.removeEventListener('touchmove', handleTouchMove);
       listenerTarget.removeEventListener('touchend', handleTouchEnd);
-      listenerTarget.removeEventListener('touchcancel', resetGesture);
+      listenerTarget.removeEventListener('touchcancel', handleTouchCancel);
     };
   }, [enabled, threshold, containerRef, attachKey]);
 
   return {
     pullDistance,
     refreshing,
-    isPulling: pullDistance > 6 || refreshing,
+    isPulling: pullDistance > 8 || refreshing,
   };
 }
 
@@ -212,20 +231,22 @@ interface PullToRefreshIndicatorProps {
 export function PullToRefreshIndicator({
   pullDistance,
   refreshing,
-  threshold = 62,
+  threshold = 80,
   positioning = 'fixed',
   topOffsetClass,
 }: PullToRefreshIndicatorProps) {
-  const visible = refreshing || pullDistance > 6;
+  const visible = refreshing || pullDistance > 8;
 
   const progress = Math.min(1, pullDistance / threshold);
-  const translateY = refreshing ? 22 : Math.max(0, Math.min(56, pullDistance * 0.58));
+  const translateY = refreshing ? 20 : Math.max(0, Math.min(54, pullDistance * 0.48));
   const scale = refreshing ? 1 : 0.72 + progress * 0.28;
   const opacity = refreshing ? 1 : Math.min(1, progress * 1.15);
 
   const radius = 9.5;
   const circumference = 2 * Math.PI * radius;
-  const dashLength = refreshing ? circumference * 0.72 : circumference * Math.max(0.14, progress * 0.85);
+  const dashLength = refreshing
+    ? circumference * 0.72
+    : circumference * Math.max(0.14, progress * 0.85);
   const rotation = refreshing ? 0 : progress * 240;
 
   const defaultTop = positioning === 'fixed' ? 'top-14' : 'top-3';
@@ -238,12 +259,14 @@ export function PullToRefreshIndicator({
           ? {
               transform: `translate(-50%, ${translateY}px) scale(${scale})`,
               opacity,
+              visibility: 'visible',
               pointerEvents: 'none',
               height: 'auto',
               overflow: 'visible',
             }
           : {
               opacity: 0,
+              visibility: 'hidden',
               height: 0,
               overflow: 'hidden',
               pointerEvents: 'none',
@@ -274,7 +297,11 @@ export function PullToRefreshIndicator({
             cy="12"
             r={radius}
             fill="none"
-            className={progress >= 1 || refreshing ? 'stroke-[#0095F6]' : 'stroke-zinc-800 dark:stroke-white'}
+            className={
+              progress >= 1 || refreshing
+                ? 'stroke-[#0095F6]'
+                : 'stroke-zinc-800 dark:stroke-white'
+            }
             strokeWidth="2.4"
             strokeLinecap="round"
             strokeDasharray={`${dashLength} ${circumference}`}

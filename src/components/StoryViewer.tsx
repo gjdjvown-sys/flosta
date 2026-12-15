@@ -278,13 +278,26 @@ export const StoryViewer: React.FC<StoryViewerProps> = ({
     if (!author) return;
     const chatId = getChatId(currentUser.id, author.id);
     const msgRef = push(ref(db, `chats/${chatId}/messages`));
+    const now = Date.now();
     await set(msgRef, {
-      id: msgRef.key || String(Date.now()),
+      id: msgRef.key || String(now),
       senderId: currentUser.id,
       text: opts.text,
       storyReply: buildStoryCardMeta(opts.kind, opts.emoji),
-      createdAt: Date.now(),
+      createdAt: now,
+      seen: false,
+      readBy: { [currentUser.id]: true },
     });
+    await update(ref(db, `chats/${chatId}`), {
+      conversationId: chatId,
+      [`participants/${currentUser.id}`]: true,
+      [`participants/${author.id}`]: true,
+      [`acceptedBy/${currentUser.id}`]: true,
+      [`lastReadAt/${currentUser.id}`]: now,
+      lastMessageText: opts.text,
+      lastMessageAt: now,
+      lastSenderId: currentUser.id,
+    }).catch(() => undefined);
 
     if (!author.isOfficial) {
       await sendPushNotification({
@@ -333,13 +346,26 @@ export const StoryViewer: React.FC<StoryViewerProps> = ({
     const note = shareMessage.trim();
     const chatId = getChatId(currentUser.id, friend.id);
     const msgRef = push(ref(db, `chats/${chatId}/messages`));
+    const now = Date.now();
     await set(msgRef, {
-      id: msgRef.key || String(Date.now()),
+      id: msgRef.key || String(now),
       senderId: currentUser.id,
       ...(note ? { text: note } : {}),
       storyReply: buildStoryCardMeta('share'),
-      createdAt: Date.now(),
+      createdAt: now,
+      seen: false,
+      readBy: { [currentUser.id]: true },
     });
+    await update(ref(db, `chats/${chatId}`), {
+      conversationId: chatId,
+      [`participants/${currentUser.id}`]: true,
+      [`participants/${friend.id}`]: true,
+      [`acceptedBy/${currentUser.id}`]: true,
+      [`lastReadAt/${currentUser.id}`]: now,
+      lastMessageText: note || 'شارك معك قصة',
+      lastMessageAt: now,
+      lastSenderId: currentUser.id,
+    }).catch(() => undefined);
 
     setSentToFriendIds((prev) => ({ ...prev, [friend.id]: true }));
     showQuickFeedback('تمت مشاركة القصة');

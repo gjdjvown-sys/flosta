@@ -301,6 +301,10 @@ export interface ChatMessage {
     accountInfo: string;
     status: 'pending' | 'approved';
   };
+  seen?: boolean;
+  seenAt?: number;
+  readBy?: Record<string, boolean>;
+  localStatus?: 'sending' | 'sent' | 'failed';
   createdAt: number;
 }
 

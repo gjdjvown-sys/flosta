@@ -2294,12 +2294,16 @@ export default function App() {
   const handleShareToFriend = async (friendId: string) => {
     if (!currentUser || !sharePostTarget) return;
     const note = shareNote.trim();
+    const now = Date.now();
     const chatId = getChatId(currentUser.id, friendId);
     const msgRef = push(ref(db, `chats/${chatId}/messages`));
+    const msgId = msgRef.key || String(now);
 
-    await set(msgRef, {
-      id: msgRef.key || String(Date.now()),
+    const payload: Record<string, unknown> = {
+      id: msgId,
       senderId: currentUser.id,
+      seen: false,
+      readBy: { [currentUser.id]: true },
       ...(note ? { text: note } : !sharePostTarget.postId ? { text: sharePostTarget.title } : {}),
       ...(sharePostTarget.postId
         ? {
@@ -2317,8 +2321,19 @@ export default function App() {
         : sharePostTarget.mediaUrl
         ? { imageUrl: sharePostTarget.mediaUrl }
         : {}),
-      createdAt: Date.now(),
-    });
+      createdAt: now,
+    };
+
+    await set(msgRef, payload);
+    await update(ref(db, `chats/${chatId}`), {
+      conversationId: chatId,
+      participants: { [currentUser.id]: true, [friendId]: true },
+      [`acceptedBy/${currentUser.id}`]: true,
+      [`lastReadAt/${currentUser.id}`]: now,
+      lastMessageText: note || sharePostTarget.title,
+      lastMessageAt: now,
+      lastSenderId: currentUser.id,
+    }).catch(() => undefined);
 
     if ((sharePostTarget.type === 'post' || sharePostTarget.type === 'reel') && sharePostTarget.postId) {
       runTransaction(ref(db, `posts/${sharePostTarget.postId}/sharesCount`), (c) => (c || 0) + 1).catch(
@@ -4402,11 +4417,12 @@ const AppPullToRefreshMain: React.FC<AppPullToRefreshMainProps> = ({
   const { pullDistance, refreshing } = usePullToRefresh({
     containerRef: scrollRef,
     enabled,
+    threshold: 80,
     attachKey: activeTab,
     onRefresh,
   });
 
-  const shiftY = refreshing ? 34 : Math.min(48, Math.round(pullDistance * 0.45));
+  const shiftY = refreshing ? 34 : Math.min(44, Math.round(pullDistance * 0.36));
   const isReelsTab = activeTab === 'reels';
 
   return (
@@ -4421,6 +4437,7 @@ const AppPullToRefreshMain: React.FC<AppPullToRefreshMainProps> = ({
       <PullToRefreshIndicator
         pullDistance={pullDistance}
         refreshing={refreshing}
+        threshold={80}
         positioning="fixed"
         topOffsetClass={activeTab === 'home' ? 'top-16' : 'top-14'}
       />
