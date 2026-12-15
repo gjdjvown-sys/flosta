@@ -23,6 +23,8 @@ const PAUSE_FEED_VIDEOS_EVENT = 'flosta:pause-feed-videos';
 interface PostCardProps {
   post: PostItem;
   author?: FlostaUser;
+  originalPost?: PostItem;
+  originalAuthor?: FlostaUser;
   users: FlostaUser[];
   currentUser: FlostaUser;
   hasStory: boolean;
@@ -44,6 +46,8 @@ interface PostCardProps {
 export const PostCard: React.FC<PostCardProps> = React.memo(({
   post,
   author,
+  originalPost,
+  originalAuthor,
   users,
   currentUser,
   hasStory,
@@ -71,17 +75,47 @@ export const PostCard: React.FC<PostCardProps> = React.memo(({
   const singleTapTimerRef = useRef<number | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const userPausedRef = useRef(false);
+  const isRepost = Boolean(post.repostOf);
+  const displayAuthor: FlostaUser | undefined = isRepost
+    ? originalAuthor ||
+      (post.repostOf
+        ? ({
+            id: post.repostOf.authorId,
+            username: post.repostOf.authorUsername,
+            fullName: post.repostOf.authorName,
+            avatar: post.repostOf.authorAvatar || '',
+            verified: false,
+            bio: '',
+            passwordHash: '',
+            followersCount: 0,
+            followingIds: {},
+            followerIds: {},
+            points: 0,
+            coins: 0,
+            usdBalance: 0,
+            createdAt: post.repostOf.originalCreatedAt || post.createdAt,
+          } as FlostaUser)
+        : undefined)
+    : author;
+  const engagementPost = isRepost && originalPost ? originalPost : post;
   const canDelete = Boolean(
     onDeletePost &&
       (post.userId === currentUser.id || isPrimaryAdminUser(currentUser))
   );
 
-  const likesCount = (post.baseLikesCount || 0) + Object.keys(post.likes || {}).length;
-  const commentsCount = Object.keys(post.comments || {}).length;
-  const viewsCount = Math.max(post.viewsCount || 0, Object.keys(post.viewedBy || {}).length);
-  const repostsCount = Math.max(post.repostsCount || 0, Object.keys(post.repostedBy || {}).length);
-  const isLiked = Boolean(post.likes?.[currentUser.id]);
-  const isRepostedByMe = Boolean(post.repostedBy?.[currentUser.id]);
+  const likesCount =
+    (engagementPost.baseLikesCount || 0) + Object.keys(engagementPost.likes || {}).length;
+  const commentsCount = Object.keys(engagementPost.comments || {}).length;
+  const viewsCount = Math.max(
+    engagementPost.viewsCount || 0,
+    Object.keys(engagementPost.viewedBy || {}).length
+  );
+  const repostsCount = Math.max(
+    engagementPost.repostsCount || 0,
+    Object.keys(engagementPost.repostedBy || {}).length
+  );
+  const isLiked = Boolean(engagementPost.likes?.[currentUser.id]);
+  const isRepostedByMe = Boolean(engagementPost.repostedBy?.[currentUser.id]);
 
   // Enforce strictly ONE playing video across the entire feed at any moment
   useEffect(() => {
@@ -201,7 +235,7 @@ export const PostCard: React.FC<PostCardProps> = React.memo(({
         singleTapTimerRef.current = null;
       }
       if (!isLiked) {
-        onToggleLike(post);
+        onToggleLike(engagementPost);
       }
       setShowHeartAnim(true);
       window.setTimeout(() => setShowHeartAnim(false), 820);
@@ -242,46 +276,42 @@ export const PostCard: React.FC<PostCardProps> = React.memo(({
             onClick={() => author && onOpenProfile(author.id)}
             className="hover:underline truncate"
           >
-            {tr(
-              `أعاد ${author?.fullName || 'مستخدم'} النشر`,
-              `${author?.fullName || 'User'} reposted`
-            )}
-          </button>
-          <span className="text-zinc-400 dark:text-zinc-500">·</span>
-          <button
-            type="button"
-            onClick={() => post.repostOf?.authorId && onOpenProfile(post.repostOf.authorId)}
-            className="text-zinc-500 dark:text-zinc-400 hover:underline truncate"
-            dir="ltr"
-          >
-            @{post.repostOf.authorUsername}
+            {tr('أعاد النشر:', 'Reposted by')}{' '}
+            <span dir="ltr">@{author?.username || 'user'}</span>
           </button>
         </div>
       )}
 
-      {/* Header */}
+      {/* Header (always displays Original Author on reposts) */}
       <div className="flex items-center justify-between px-3 py-2.5">
         <div className="flex items-center gap-2.5 min-w-0">
           <Avatar
-            src={author?.avatar}
-            name={author?.fullName || tr('فلوستا', 'Flosta')}
+            src={displayAuthor?.avatar}
+            name={displayAuthor?.fullName || tr('فلوستا', 'Flosta')}
             size="sm"
             hasStory={hasStory}
-            onClick={() => (hasStory && author ? onOpenStory(author.id) : author && onOpenProfile(author.id))}
+            onClick={() =>
+              hasStory && displayAuthor
+                ? onOpenStory(displayAuthor.id)
+                : displayAuthor && onOpenProfile(displayAuthor.id)
+            }
           />
           <div className="min-w-0">
             <button
               type="button"
-              onClick={() => author && onOpenProfile(author.id)}
+              onClick={() => displayAuthor && onOpenProfile(displayAuthor.id)}
               className="text-sm font-semibold text-zinc-900 dark:text-white hover:opacity-80 flex items-center gap-1"
             >
-              <UserNameBadge name={author?.fullName || tr('مستخدم فلوستا', 'Flosta User')} verified={author?.verified} />
-              {author?.isPrivate && (
+              <UserNameBadge
+                name={displayAuthor?.fullName || tr('مستخدم فلوستا', 'Flosta User')}
+                verified={displayAuthor?.verified}
+              />
+              {displayAuthor?.isPrivate && (
                 <LockIcon className="w-3.5 h-3.5 text-zinc-500 dark:text-zinc-400 shrink-0" />
               )}
             </button>
             <p className="text-[11px] text-zinc-500">
-              <span dir="ltr">@{author?.username || 'user'}</span>
+              <span dir="ltr">@{displayAuthor?.username || 'user'}</span>
               <span aria-hidden="true"> · </span>
               <span>{timeLabel}</span>
             </p>
@@ -451,10 +481,10 @@ export const PostCard: React.FC<PostCardProps> = React.memo(({
                         detail: { id: post.id, el: videoRef.current },
                       })
                     );
-                    onRecordView?.(post);
+                    onRecordView?.(engagementPost);
                   }}
                   onPause={() => setIsPlaying(false)}
-                  className="w-full max-h-[560px] object-cover bg-black"
+                  className="w-full max-h-[560px] object-contain bg-black"
                 />
             <div className="absolute top-3 right-3 z-10 px-2.5 py-1 rounded-lg bg-black/65 backdrop-blur-md border border-white/15 flex items-center gap-1.5 text-[11px] font-semibold text-white pointer-events-none">
               <EyeIcon className="w-3.5 h-3.5 text-sky-400" />
@@ -522,7 +552,7 @@ export const PostCard: React.FC<PostCardProps> = React.memo(({
         <div className="flex items-center gap-1">
           <button
             type="button"
-            onClick={() => onToggleLike(post)}
+            onClick={() => onToggleLike(engagementPost)}
             aria-label={tr('إعجاب', 'Like')}
             className="min-h-[42px] min-w-[42px] flex items-center justify-center text-zinc-900 dark:text-zinc-100 hover:opacity-75 transition-transform active:scale-90"
           >
@@ -530,7 +560,7 @@ export const PostCard: React.FC<PostCardProps> = React.memo(({
           </button>
           <button
             type="button"
-            onClick={() => onOpenComments(post)}
+            onClick={() => onOpenComments(engagementPost)}
             aria-label={tr('التعليقات', 'Comments')}
             className="min-h-[42px] min-w-[42px] flex items-center justify-center text-zinc-900 dark:text-zinc-100 hover:opacity-75 transition-transform active:scale-90"
           >
@@ -538,7 +568,7 @@ export const PostCard: React.FC<PostCardProps> = React.memo(({
           </button>
           <button
             type="button"
-            onClick={() => onSharePost(post)}
+            onClick={() => onSharePost(engagementPost)}
             aria-label={tr('مشاركة', 'Share')}
             className="min-h-[42px] min-w-[42px] flex items-center justify-center text-zinc-900 dark:text-zinc-100 hover:opacity-75 transition-transform active:scale-90"
           >
@@ -547,7 +577,7 @@ export const PostCard: React.FC<PostCardProps> = React.memo(({
           {onRepostPost && (
             <button
               type="button"
-              onClick={() => onRepostPost(post)}
+              onClick={() => onRepostPost(engagementPost)}
               aria-label={tr('إعادة نشر', 'Repost')}
               className={`min-h-[42px] px-2 flex items-center justify-center gap-1 hover:opacity-80 transition-transform active:scale-90 ${
                 isRepostedByMe
@@ -591,17 +621,17 @@ export const PostCard: React.FC<PostCardProps> = React.memo(({
         </div>
 
         {post.repostOf ? (
-          post.repostOf.originalCaption ? (
+          (originalPost?.caption || post.repostOf.originalCaption) ? (
             <p className="text-xs sm:text-sm text-zinc-700 dark:text-zinc-300 leading-relaxed">
               <button
                 type="button"
-                onClick={() => post.repostOf?.authorId && onOpenProfile(post.repostOf.authorId)}
+                onClick={() => displayAuthor && onOpenProfile(displayAuthor.id)}
                 className="font-bold text-zinc-900 dark:text-white me-1.5 hover:underline"
               >
-                {post.repostOf.authorName}
+                {displayAuthor?.fullName || post.repostOf.authorName}
               </button>
               <RichMentionText
-                text={post.repostOf.originalCaption}
+                text={originalPost?.caption || post.repostOf.originalCaption || ''}
                 users={users}
                 onMentionClick={onOpenProfile}
               />
@@ -629,7 +659,7 @@ export const PostCard: React.FC<PostCardProps> = React.memo(({
         {commentsCount > 0 && (
           <button
             type="button"
-            onClick={() => onOpenComments(post)}
+            onClick={() => onOpenComments(engagementPost)}
             className="text-xs text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200 block pt-0.5"
           >
             {tr(`عرض جميع التعليقات (${commentsCount})`, `View all ${commentsCount} comments`)}

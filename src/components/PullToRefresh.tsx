@@ -216,7 +216,7 @@ export function usePullToRefresh({
   return {
     pullDistance,
     refreshing,
-    isPulling: pullDistance > 8 || refreshing,
+    isPulling: pullDistance > 15 || refreshing,
   };
 }
 
@@ -235,7 +235,8 @@ export function PullToRefreshIndicator({
   positioning = 'fixed',
   topOffsetClass,
 }: PullToRefreshIndicatorProps) {
-  const visible = refreshing || pullDistance > 8;
+  const isPulling = refreshing || pullDistance > 15;
+  if (!isPulling) return null;
 
   const progress = Math.min(1, pullDistance / threshold);
   const translateY = refreshing ? 20 : Math.max(0, Math.min(54, pullDistance * 0.48));
@@ -253,26 +254,12 @@ export function PullToRefreshIndicator({
 
   return (
     <div
-      className={`${positioning} left-1/2 -translate-x-1/2 ${topOffsetClass || defaultTop} z-40 select-none transition-all duration-150`}
-      style={
-        visible
-          ? {
-              transform: `translate(-50%, ${translateY}px) scale(${scale})`,
-              opacity,
-              visibility: 'visible',
-              pointerEvents: 'none',
-              height: 'auto',
-              overflow: 'visible',
-            }
-          : {
-              opacity: 0,
-              visibility: 'hidden',
-              height: 0,
-              overflow: 'hidden',
-              pointerEvents: 'none',
-              transform: 'translate(-50%, 0) scale(0.5)',
-            }
-      }
+      className={`${positioning} left-1/2 -translate-x-1/2 ${topOffsetClass || defaultTop} z-40 select-none transition-transform duration-150`}
+      style={{
+        transform: `translate(-50%, ${translateY}px) scale(${scale})`,
+        opacity,
+        pointerEvents: 'none',
+      }}
       aria-live="polite"
       aria-label="تحديث المحتوى"
     >

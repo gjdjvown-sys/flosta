@@ -114,7 +114,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     (uid) => Boolean(currentUser.blockedIds?.[uid])
   );
 
-  const [tab, setTab] = useState<'posts' | 'reels' | 'saved'>('posts');
+  const [tab, setTab] = useState<'posts' | 'reels' | 'reposts' | 'saved'>('posts');
   const [menuOpen, setMenuOpen] = useState(false);
   const [otherOptionsOpen, setOtherOptionsOpen] = useState(false);
   const [blockedListOpen, setBlockedListOpen] = useState(false);
@@ -178,11 +178,20 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
   const activeBioMentionQuery = editOpen ? getActiveMentionQuery(bio) : null;
 
-  const userPosts = posts.filter((p) => p.userId === profileUser.id && p.type === 'post');
-  const userReels = posts.filter((p) => p.userId === profileUser.id && p.type === 'reel');
+  const userPosts = posts.filter((p) => p.userId === profileUser.id && p.type === 'post' && !p.repostOf);
+  const userReels = posts.filter((p) => p.userId === profileUser.id && p.type === 'reel' && !p.repostOf);
+  const userReposts = posts.filter((p) => p.userId === profileUser.id && Boolean(p.repostOf));
 
   const displayedItems =
-    tab === 'posts' ? userPosts : tab === 'reels' ? userReels : isOwnProfile ? savedPosts : [];
+    tab === 'posts'
+      ? userPosts
+      : tab === 'reels'
+      ? userReels
+      : tab === 'reposts'
+      ? userReposts
+      : isOwnProfile
+      ? savedPosts
+      : [];
 
   const followerUsers = useMemo(() => {
     const ids = Object.keys(profileUser.followerIds || {}).filter(
@@ -699,7 +708,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       ) : (
         <>
           {/* Profile Tabs */}
-          <div className={`grid ${isOwnProfile ? 'grid-cols-3' : 'grid-cols-2'} border-t border-zinc-200 dark:border-zinc-900 mb-1`}>
+          <div className={`grid ${isOwnProfile ? 'grid-cols-4' : 'grid-cols-3'} border-t border-zinc-200 dark:border-zinc-900 mb-1`}>
             <button
               type="button"
               onClick={() => setTab('posts')}
@@ -722,6 +731,17 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             >
               {tr('الريلز', 'Reels')}
             </button>
+            <button
+              type="button"
+              onClick={() => setTab('reposts')}
+              className={`py-3 text-xs font-semibold border-t-2 transition-colors ${
+                tab === 'reposts'
+                  ? 'border-zinc-900 dark:border-white text-zinc-900 dark:text-white'
+                  : 'border-transparent text-zinc-500'
+              }`}
+            >
+              {tr('إعادات النشر', 'Reposts')}
+            </button>
             {isOwnProfile && (
               <button
                 type="button"
@@ -742,6 +762,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             <div className="py-16 text-center text-zinc-500 text-xs">
               {tab === 'saved'
                 ? tr('لا توجد عناصر محفوظة بعد', 'No saved items yet')
+                : tab === 'reposts'
+                ? tr('لا توجد إعادات نشر بعد', 'No reposts yet')
                 : tab === 'reels'
                 ? tr('لا توجد مقاطع ريلز منشورة', 'No reels published yet')
                 : tr('لا توجد منشورات بعد', 'No posts yet')}

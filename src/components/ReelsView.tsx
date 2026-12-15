@@ -33,6 +33,7 @@ import { RichMentionText } from './RichMentionText';
 
 interface ReelsViewProps {
   reels: PostItem[];
+  postsById?: Record<string, PostItem>;
   initialReelId?: string | null;
   usersMap: Record<string, FlostaUser>;
   currentUser: FlostaUser;
@@ -71,6 +72,7 @@ function getPermutedReels(baseList: PostItem[], cycle: number): PostItem[] {
 
 export const ReelsView: React.FC<ReelsViewProps> = ({
   reels,
+  postsById,
   initialReelId = null,
   usersMap,
   currentUser,
@@ -507,8 +509,12 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
       window.clearTimeout(tapTimerRef.current);
       tapTimerRef.current = null;
       lastTapKeyRef.current = null;
-      if (!reel.likes?.[currentUser.id]) {
-        onToggleLike(reel);
+      const targetReel =
+        reel.repostOf?.postId && postsById?.[reel.repostOf.postId]
+          ? postsById[reel.repostOf.postId]
+          : reel;
+      if (!targetReel.likes?.[currentUser.id]) {
+        onToggleLike(targetReel);
       }
       setHeartPopKey(slideKey);
       window.setTimeout(() => setHeartPopKey(null), 820);
@@ -685,12 +691,14 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
         />
       )}
 
-      <PullToRefreshIndicator
-        pullDistance={0}
-        refreshing={ptrRefreshing}
-        positioning="fixed"
-        topOffsetClass="top-14"
-      />
+      {ptrRefreshing && (
+        <PullToRefreshIndicator
+          pullDistance={0}
+          refreshing={ptrRefreshing}
+          positioning="fixed"
+          topOffsetClass="top-14"
+        />
+      )}
 
       {timelineSlides.length === 0 ? (
         <div className="h-full w-full flex flex-col items-center justify-center text-center px-6 bg-black sm:rounded-2xl sm:border sm:border-zinc-800">
@@ -768,21 +776,46 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
               const reel = slide.reel;
               const slideKey = slide.slideKey;
               const isCurrentSlide = slideIdx === activeSlideIndex;
-              const author = usersMap[reel.userId];
-              const isLiked = Boolean(reel.likes?.[currentUser.id]);
+              const reposterAuthor = usersMap[reel.userId];
+              const originalReel =
+                reel.repostOf?.postId && postsById?.[reel.repostOf.postId]
+                  ? postsById[reel.repostOf.postId]
+                  : undefined;
+              const engagementReel = originalReel || reel;
+              const author = reel.repostOf
+                ? usersMap[reel.repostOf.authorId] ||
+                  ({
+                    id: reel.repostOf.authorId,
+                    username: reel.repostOf.authorUsername,
+                    fullName: reel.repostOf.authorName,
+                    avatar: reel.repostOf.authorAvatar || '',
+                    verified: false,
+                    bio: '',
+                    passwordHash: '',
+                    followersCount: 0,
+                    followingIds: {},
+                    followerIds: {},
+                    points: 0,
+                    coins: 0,
+                    usdBalance: 0,
+                    createdAt: reel.repostOf.originalCreatedAt || reel.createdAt,
+                  } as FlostaUser)
+                : reposterAuthor;
+              const isLiked = Boolean(engagementReel.likes?.[currentUser.id]);
               const isSaved = Boolean(currentUser.savedPostIds?.[reel.id]);
-              const isFollowing = Boolean(currentUser.followingIds?.[reel.userId]);
+              const isFollowing = Boolean(author && currentUser.followingIds?.[author.id]);
               const isFollowRequested = Boolean(author?.followRequestIds?.[currentUser.id]);
               const likesCount =
-                (reel.baseLikesCount || 0) + Object.keys(reel.likes || {}).length;
-              const commentsCount = Object.keys(reel.comments || {}).length;
+                (engagementReel.baseLikesCount || 0) +
+                Object.keys(engagementReel.likes || {}).length;
+              const commentsCount = Object.keys(engagementReel.comments || {}).length;
               const repostsCount = Math.max(
-                reel.repostsCount || 0,
-                Object.keys(reel.repostedBy || {}).length
+                engagementReel.repostsCount || 0,
+                Object.keys(engagementReel.repostedBy || {}).length
               );
-              const isRepostedByMe = Boolean(reel.repostedBy?.[currentUser.id]);
+              const isRepostedByMe = Boolean(engagementReel.repostedBy?.[currentUser.id]);
               const shouldPreloadVideo = Math.abs(slideIdx - activeSlideIndex) <= 1;
-              const reelSound = getReelSoundInfo(reel);
+              const reelSound = getReelSoundInfo(engagementReel);
               const hasExternalSound = Boolean(reel.soundTrack?.sourceAudioUrl);
               const rawVideoSrc = sanitizeMediaUrl(optimizeCloudinaryVideoUrl(reel.mediaUrl));
               const posterSrc = sanitizeMediaUrl(getCloudinaryVideoPosterUrl(reel.mediaUrl));
@@ -863,7 +896,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                       aria-hidden="true"
                       loading="eager"
                       decoding="async"
-                      className="absolute inset-0 w-full h-full object-cover pointer-events-none"
+                      className="absolute inset-0 w-full h-full object-contain pointer-events-none"
                     />
                   )}
                   <video
@@ -904,7 +937,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                         }
                       }
                     }}
-                    className="relative z-10 w-full h-full object-cover"
+                    className="relative z-10 w-full h-full object-contain"
                   />
 
                   {/* Center Sound Toggle Badge */}
@@ -940,7 +973,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
-                        onToggleLike(reel);
+                        onToggleLike(engagementReel);
                       }}
                       className="flex flex-col items-center gap-0.5 text-white active:scale-90 transition-transform drop-shadow-[0_2px_6px_rgba(0,0,0,0.75)]"
                     >
@@ -956,7 +989,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
-                        onOpenComments(reel);
+                        onOpenComments(engagementReel);
                       }}
                       className="flex flex-col items-center gap-0.5 text-white active:scale-90 transition-transform drop-shadow-[0_2px_6px_rgba(0,0,0,0.75)]"
                     >
@@ -972,7 +1005,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
-                        onSharePost(reel);
+                        onSharePost(engagementReel);
                       }}
                       className="flex flex-col items-center gap-0.5 text-white active:scale-90 transition-transform drop-shadow-[0_2px_6px_rgba(0,0,0,0.75)]"
                     >
@@ -980,7 +1013,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                         <ShareIcon className="w-7 h-7" />
                       </div>
                       <span className="text-[11px] font-mono-num font-semibold">
-                        {formatCompactNumber(reel.sharesCount || 0)}
+                        {formatCompactNumber(engagementReel.sharesCount || 0)}
                       </span>
                     </button>
 
@@ -989,7 +1022,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
-                          onRepostReel(reel);
+                          onRepostReel(engagementReel);
                         }}
                         aria-label={tr('إعادة نشر الريلز', 'Repost reel')}
                         className={`flex flex-col items-center gap-0.5 active:scale-90 transition-transform drop-shadow-[0_2px_6px_rgba(0,0,0,0.75)] ${
@@ -1065,15 +1098,20 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                   {/* Bottom Author, Caption & Sound Ticker */}
                   <div className="absolute inset-x-0 bottom-0 z-20 p-4 ps-4 pe-16 pt-20 bg-gradient-to-t from-black/85 via-black/45 to-transparent">
                     {reel.repostOf && (
-                      <div className="mb-2 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/20 border border-emerald-400/35 text-[11px] font-semibold text-emerald-300">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenProfile(reel.userId);
+                        }}
+                        className="mb-2 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/20 border border-emerald-400/35 text-[11px] font-semibold text-emerald-300 hover:bg-emerald-500/30 transition-colors"
+                      >
                         <RepostIcon className="w-3.5 h-3.5 shrink-0" filled />
                         <span>
-                          {tr(
-                            `أعاد ${author?.fullName || 'مستخدم'} النشر من @${reel.repostOf.authorUsername}`,
-                            `Reposted by ${author?.fullName || 'User'} · @${reel.repostOf.authorUsername}`
-                          )}
+                          {tr('أعاد النشر:', 'Reposted by')}{' '}
+                          <span dir="ltr">@{reposterAuthor?.username || 'user'}</span>
                         </span>
-                      </div>
+                      </button>
                     )}
                     <div className="flex items-center gap-2.5 mb-2 flex-wrap">
                       <Avatar

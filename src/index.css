@@ -15,7 +15,7 @@
     height: 100dvh;
     overflow-x: hidden;
     overscroll-behavior-x: none;
-    overscroll-behavior-y: contain;
+    overscroll-behavior-y: none;
     -webkit-tap-highlight-color: transparent;
   }
 
@@ -129,3 +129,73 @@
 .animate-view-once-paused {
   animation-play-state: paused;
 }
+
+@keyframes flostaSplashLogoIn {
+  from {
+    opacity: 0;
+    transform: scale(0.92) translateZ(0);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateZ(0);
+  }
+}
+
+.flosta-splash-logo {
+  will-change: transform, opacity;
+  animation: flostaSplashLogoIn 360ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.flosta-splash-overlay {
+  will-change: opacity;
+  transition: opacity 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes flostaChatSlideIn {
+  from {
+    opacity: 0;
+    transform: translate3d(-20px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes flostaChatSlideOut {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(-20px, 0, 0);
+  }
+}
+
+.flosta-chat-enter {
+  will-change: transform, opacity;
+  animation: flostaChatSlideIn 260ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.flosta-chat-exit {
+  will-change: transform, opacity;
+  animation: flostaChatSlideOut 240ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes flostaMsgRise {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.flosta-msg-enter {
+  will-change: transform, opacity;
+  animation: flostaMsgRise 220ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+

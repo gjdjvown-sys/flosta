@@ -3,7 +3,7 @@ import { AdminRoomModal } from './components/AdminRoomModal';
 import { AuthScreen } from './components/AuthScreen';
 import { Avatar, UserNameBadge } from './components/Avatar';
 import { CallModal } from './components/CallModal';
-import { ChatView } from './components/ChatView';
+import { ChatView, RawChatThread } from './components/ChatView';
 import { CommentsSheet } from './components/CommentsSheet';
 import { CreateModal, SharedQaDraft, StartBackgroundUploadPayload } from './components/CreateModal';
 import {
@@ -314,7 +314,18 @@ export default function App() {
       return false;
     }
   });
+  const [introSplashPhase, setIntroSplashPhase] = useState<'in' | 'out' | 'done'>('in');
   const [switchPrefillIdentifier, setSwitchPrefillIdentifier] = useState('');
+
+  useEffect(() => {
+    if (booting) return;
+    const tOut = window.setTimeout(() => setIntroSplashPhase('out'), 360);
+    const tDone = window.setTimeout(() => setIntroSplashPhase('done'), 600);
+    return () => {
+      window.clearTimeout(tOut);
+      window.clearTimeout(tDone);
+    };
+  }, [booting]);
 
   // Cloud synchronized RTDB collections (pre-populated synchronously from warm cache / starter snapshot)
   const [usersMap, setUsersMap] = useState<Record<string, FlostaUser>>(() => INITIAL_BOOT_DATA.users);
@@ -1565,38 +1576,52 @@ export default function App() {
 
   const handleToggleLike = async (post: PostItem) => {
     if (!currentUser) return;
-    await ensureAiCatalogPostExists(post);
-    const isLiked = Boolean(post.likes?.[currentUser.id]);
-    await update(ref(db, `posts/${post.id}/likes`), {
+    const targetPost =
+      post.repostOf?.postId && postsById[post.repostOf.postId]
+        ? postsById[post.repostOf.postId]
+        : post;
+    await ensureAiCatalogPostExists(targetPost);
+    const isLiked = Boolean(targetPost.likes?.[currentUser.id]);
+    await update(ref(db, `posts/${targetPost.id}/likes`), {
       [currentUser.id]: isLiked ? null : true,
     });
 
-    if (!isLiked && post.userId !== currentUser.id && !AI_REEL_CREATORS[post.userId]) {
+    if (!isLiked && targetPost.userId !== currentUser.id && !AI_REEL_CREATORS[targetPost.userId]) {
       await sendPushNotification({
-        recipientId: post.userId,
+        recipientId: targetPost.userId,
         sender: currentUser,
         type: 'like',
         title: `إعجاب جديد من ${currentUser.fullName}`,
-        body: post.caption ? `أعجب بمنشورك: "${post.caption.slice(0, 40)}"` : 'أعجب بمنشورك',
-        targetId: post.id,
+        body: targetPost.caption ? `أعجب بمنشورك: "${targetPost.caption.slice(0, 40)}"` : 'أعجب بمنشورك',
+        targetId: targetPost.id,
       });
     }
   };
 
   const handleRecordVideoView = (post: PostItem) => {
     if (!currentUser) return;
-    if (post.mediaType !== 'video' && post.mediaType !== 'ai_reel' && post.type !== 'reel') return;
-    if (viewedVideosSessionRef.current.has(post.id)) return;
-    viewedVideosSessionRef.current.add(post.id);
+    const targetPost =
+      post.repostOf?.postId && postsById[post.repostOf.postId]
+        ? postsById[post.repostOf.postId]
+        : post;
+    if (
+      targetPost.mediaType !== 'video' &&
+      targetPost.mediaType !== 'ai_reel' &&
+      targetPost.type !== 'reel'
+    ) {
+      return;
+    }
+    if (viewedVideosSessionRef.current.has(targetPost.id)) return;
+    viewedVideosSessionRef.current.add(targetPost.id);
 
-    if (post.isAiCatalog && !postsById[post.id]) {
+    if (targetPost.isAiCatalog && !postsById[targetPost.id]) {
       return;
     }
 
-    runTransaction(ref(db, `posts/${post.id}/viewsCount`), (count) => (count || 0) + 1).catch(
+    runTransaction(ref(db, `posts/${targetPost.id}/viewsCount`), (count) => (count || 0) + 1).catch(
       () => undefined
     );
-    update(ref(db, `posts/${post.id}/viewedBy`), {
+    update(ref(db, `posts/${targetPost.id}/viewedBy`), {
       [currentUser.id]: true,
     }).catch(() => undefined);
   };
@@ -2057,14 +2082,15 @@ export default function App() {
       await remove(ref(db, `posts/${post.id}`));
       let clawedBackDaily = false;
 
-      // Auto-deduct the 20 daily points if a user deletes a reel within 24 hours
-      if (post.type === 'reel' && Date.now() - post.createdAt < 24 * 60 * 60 * 1000) {
+      // Auto-deduct the 20 daily points if a user deletes an original reel within 24 hours
+      if (post.type === 'reel' && !post.repostOf && Date.now() - post.createdAt < 24 * 60 * 60 * 1000) {
         const postDayKey = getTodayDayKey(post.createdAt);
         const remainingTodayReels = posts.filter(
           (p) =>
             p.id !== post.id &&
             p.userId === post.userId &&
             p.type === 'reel' &&
+            !p.repostOf &&
             getTodayDayKey(p.createdAt) === postDayKey
         ).length;
 
@@ -2460,15 +2486,34 @@ export default function App() {
     }
   };
 
+  const introSplashOverlay =
+    introSplashPhase !== 'done' ? (
+      <div
+        className={`fixed inset-0 z-[100] bg-white dark:bg-black flex flex-col items-center justify-center gap-3.5 pointer-events-none flosta-splash-overlay ${
+          introSplashPhase === 'out' ? 'opacity-0' : 'opacity-100'
+        }`}
+        aria-hidden="true"
+      >
+        <div className="flosta-splash-logo flex flex-col items-center gap-3">
+          <FlostaAppIcon className="w-20 h-20 rounded-[22px] shadow-[0_14px_40px_rgba(217,31,136,0.32)]" />
+          <span className="text-xl font-display font-extrabold text-zinc-900 dark:text-white tracking-tight">
+            {tr('فلوستا', 'Flosta')}
+          </span>
+        </div>
+      </div>
+    ) : null;
+
   if (booting) {
     return (
       <div className="h-[100dvh] w-screen overflow-hidden bg-white dark:bg-black flex flex-col items-center justify-center gap-4">
-        <FlostaAppIcon className="w-20 h-20 rounded-[22px] shadow-[0_12px_40px_rgba(217,31,136,0.35)]" />
-        <div className="text-center space-y-1">
-          <p className="text-lg font-display font-extrabold text-zinc-900 dark:text-white tracking-tight">
-            {tr('فلوستا', 'Flosta')}
-          </p>
-          <p className="text-[11px] text-zinc-500">{tr('جاري الفتح الفوري...', 'Opening instantly...')}</p>
+        <div className="flosta-splash-logo flex flex-col items-center gap-3">
+          <FlostaAppIcon className="w-20 h-20 rounded-[22px] shadow-[0_12px_40px_rgba(217,31,136,0.35)]" />
+          <div className="text-center space-y-1">
+            <p className="text-lg font-display font-extrabold text-zinc-900 dark:text-white tracking-tight">
+              {tr('فلوستا', 'Flosta')}
+            </p>
+            <p className="text-[11px] text-zinc-500">{tr('جاري الفتح الفوري...', 'Opening instantly...')}</p>
+          </div>
         </div>
       </div>
     );
@@ -2476,17 +2521,21 @@ export default function App() {
 
   if (!currentUser) {
     return (
-      <AuthScreen
-        onSuccess={handleAuthSuccess}
-        onQuickSwitch={handleSwitchAccount}
-        savedAccounts={savedAccounts}
-      />
+      <>
+        {introSplashOverlay}
+        <AuthScreen
+          onSuccess={handleAuthSuccess}
+          onQuickSwitch={handleSwitchAccount}
+          savedAccounts={savedAccounts}
+        />
+      </>
     );
   }
 
   if (currentUser.isBanned) {
     return (
       <div className="min-h-screen bg-white dark:bg-black flex flex-col items-center justify-center p-6 text-center">
+        {introSplashOverlay}
         <div className="w-full max-w-sm bg-zinc-50 dark:bg-zinc-950 border border-rose-500/30 rounded-3xl p-6 space-y-4">
           <div className="w-14 h-14 mx-auto rounded-full bg-rose-500/15 border border-rose-500/30 flex items-center justify-center text-rose-500 dark:text-rose-400 text-2xl font-bold">
             !
@@ -2712,7 +2761,11 @@ export default function App() {
         if (isReel) {
           const allPostsSnap = await get(ref(db, 'posts'));
           const allReelsList = normalizePostsList(allPostsSnap.val()).filter(
-            (p) => p.type === 'reel' && !p.isAiCatalog && !(p.id || '').startsWith('ai_reel_')
+            (p) =>
+              p.type === 'reel' &&
+              !p.repostOf &&
+              !p.isAiCatalog &&
+              !(p.id || '').startsWith('ai_reel_')
           );
           const totalReelsCount = allReelsList.length;
 
@@ -2858,7 +2911,11 @@ export default function App() {
 
       const allPostsSnap = await get(ref(db, 'posts'));
       const allReelsList = normalizePostsList(allPostsSnap.val()).filter(
-        (p) => p.type === 'reel' && !p.isAiCatalog && !(p.id || '').startsWith('ai_reel_')
+        (p) =>
+          p.type === 'reel' &&
+          !p.repostOf &&
+          !p.isAiCatalog &&
+          !(p.id || '').startsWith('ai_reel_')
       );
       const totalReelsCount = allReelsList.length;
 
@@ -3496,42 +3553,49 @@ export default function App() {
                   </div>
                 ) : (
                   <>
-                    {displayedFeedPosts.map((post) => (
-                      <PostCard
-                        key={post.id}
-                        post={post}
-                        author={usersMap[post.userId]}
-                        users={usersList}
-                        currentUser={currentUser}
-                        hasStory={(storiesByUser[post.userId] || []).length > 0}
-                        isSaved={Boolean(currentUser.savedPostIds?.[post.id])}
-                        onToggleLike={handleToggleLike}
-                        onOpenComments={(p) => setCommentsPostId(p.id)}
-                        onSharePost={(p) => {
-                          const author = usersMap[p.userId];
-                          openShareModal({
-                            postId: p.id,
-                            authorId: p.userId,
-                            authorName: author?.fullName || 'فلوستا',
-                            authorUsername: author?.username || 'flosta',
-                            type: 'post',
-                            mediaType: p.mediaType,
-                            mediaUrl: p.mediaUrl,
-                            title: `منشور من ${author?.fullName || 'فلوستا'}`,
-                            text: p.caption || '',
-                          });
-                        }}
-                        onToggleSave={handleToggleSave}
-                        onReportPost={handleReportPost}
-                        onDeletePost={handleDeletePost}
-                        onRecordView={handleRecordVideoView}
-                        onRepostPost={setRepostTargetPost}
-                        onBlockUser={handleToggleBlockUser}
-                        onOpenStory={handleOpenUserStory}
-                        onOpenReels={openPostInReels}
-                        onOpenProfile={openUserProfile}
-                      />
-                    ))}
+                    {displayedFeedPosts.map((post) => {
+                      const effectiveAuthorId = post.repostOf?.authorId || post.userId;
+                      return (
+                        <PostCard
+                          key={post.id}
+                          post={post}
+                          author={usersMap[post.userId]}
+                          originalPost={post.repostOf?.postId ? postsById[post.repostOf.postId] : undefined}
+                          originalAuthor={
+                            post.repostOf?.authorId ? mergedUsersMap[post.repostOf.authorId] : undefined
+                          }
+                          users={usersList}
+                          currentUser={currentUser}
+                          hasStory={(storiesByUser[effectiveAuthorId] || []).length > 0}
+                          isSaved={Boolean(currentUser.savedPostIds?.[post.id])}
+                          onToggleLike={handleToggleLike}
+                          onOpenComments={(p) => setCommentsPostId(p.id)}
+                          onSharePost={(p) => {
+                            const author = mergedUsersMap[p.userId];
+                            openShareModal({
+                              postId: p.id,
+                              authorId: p.userId,
+                              authorName: author?.fullName || 'فلوستا',
+                              authorUsername: author?.username || 'flosta',
+                              type: 'post',
+                              mediaType: p.mediaType,
+                              mediaUrl: p.mediaUrl,
+                              title: `منشور من ${author?.fullName || 'فلوستا'}`,
+                              text: p.caption || '',
+                            });
+                          }}
+                          onToggleSave={handleToggleSave}
+                          onReportPost={handleReportPost}
+                          onDeletePost={handleDeletePost}
+                          onRecordView={handleRecordVideoView}
+                          onRepostPost={setRepostTargetPost}
+                          onBlockUser={handleToggleBlockUser}
+                          onOpenStory={handleOpenUserStory}
+                          onOpenReels={openPostInReels}
+                          onOpenProfile={openUserProfile}
+                        />
+                      );
+                    })}
                     {feedRenderLimit < feedPosts.length && (
                       <div ref={feedSentinelRef} className="h-12 flex items-center justify-center">
                         <span className="w-5 h-5 rounded-full border-2 border-zinc-700 border-t-zinc-300 animate-spin" />
@@ -3559,6 +3623,7 @@ export default function App() {
           {activeTab === 'reels' && (
             <ReelsView
               reels={reelsForView}
+              postsById={postsById}
               initialReelId={focusedReelPostId}
               usersMap={mergedUsersMap}
               currentUser={currentUser}
@@ -3810,6 +3875,8 @@ export default function App() {
           )}
           callLogs={callLogs}
           initialPartnerId={chatPartnerId}
+          initialChatsMap={chatsSummaryMap as unknown as Record<string, RawChatThread>}
+          initialGroupsMap={groupsSummaryMap}
           onClose={() => setChatOpen(false)}
           onStartCall={handleStartCall}
           onOpenProfile={(uid) => {
@@ -4361,14 +4428,24 @@ export default function App() {
             <PostCard
               post={detailPost}
               author={usersMap[detailPost.userId]}
+              originalPost={
+                detailPost.repostOf?.postId ? postsById[detailPost.repostOf.postId] : undefined
+              }
+              originalAuthor={
+                detailPost.repostOf?.authorId
+                  ? mergedUsersMap[detailPost.repostOf.authorId]
+                  : undefined
+              }
               users={usersList}
               currentUser={currentUser}
-              hasStory={(storiesByUser[detailPost.userId] || []).length > 0}
+              hasStory={
+                (storiesByUser[detailPost.repostOf?.authorId || detailPost.userId] || []).length > 0
+              }
               isSaved={Boolean(currentUser.savedPostIds?.[detailPost.id])}
               onToggleLike={handleToggleLike}
               onOpenComments={(p) => setCommentsPostId(p.id)}
               onSharePost={(p) => {
-                const author = usersMap[p.userId];
+                const author = mergedUsersMap[p.userId];
                 openShareModal({
                   postId: p.id,
                   authorId: p.userId,
@@ -4446,6 +4523,8 @@ export default function App() {
           {toastMessage}
         </div>
       )}
+
+      {introSplashOverlay}
     </div>
   );
 }
@@ -4465,7 +4544,7 @@ const AppPullToRefreshMain: React.FC<AppPullToRefreshMainProps> = ({
   onRefresh,
   children,
 }) => {
-  const { pullDistance, refreshing } = usePullToRefresh({
+  const { pullDistance, refreshing, isPulling } = usePullToRefresh({
     containerRef: scrollRef,
     enabled,
     threshold: 80,
@@ -4485,7 +4564,7 @@ const AppPullToRefreshMain: React.FC<AppPullToRefreshMainProps> = ({
           : 'overflow-y-auto overflow-x-hidden overscroll-y-contain pb-4 lg:pb-6'
       }`}
     >
-      {enabled && (
+      {enabled && isPulling && (pullDistance > 15 || refreshing) && (
         <PullToRefreshIndicator
           pullDistance={pullDistance}
           refreshing={refreshing}

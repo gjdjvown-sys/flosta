@@ -2417,7 +2417,7 @@ export const CreateModal: React.FC<CreateModalProps> = ({
                       }
                     }
                   }}
-                  className="w-full max-h-72 object-cover"
+                  className="w-full max-h-72 object-contain bg-black"
                 />
               ) : (
                 <img src={mediaUrl} alt="معاينة" className="w-full max-h-72 object-cover" />

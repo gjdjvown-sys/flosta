@@ -80,9 +80,9 @@ export const WalletModal: React.FC<WalletModalProps> = ({
 
   const todayKey = getTodayDayKey();
 
-  // Compute user's active today reels & real unique reel views (excluding self-views)
+  // Compute user's active today reels & real unique reel views (excluding reposts and self-views)
   const myReels = useMemo(
-    () => posts.filter((p) => p.userId === currentUser.id && p.type === 'reel'),
+    () => posts.filter((p) => p.userId === currentUser.id && p.type === 'reel' && !p.repostOf),
     [posts, currentUser.id]
   );
 

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useBackHandler } from '../lib/backStack';
 import { getAuthHeaders } from '../lib/authSession';
 import { getCloudinaryAudioUrl, uploadDataUrlToCloudinary, uploadToCloudinary } from '../lib/cloudinary';
@@ -40,6 +40,7 @@ import {
   SparkIcon,
   VideoCallIcon,
 } from './Icons';
+import { PullToRefreshIndicator, usePullToRefresh } from './PullToRefresh';
 import { ReportTarget } from './ReportModal';
 import {
   applyMentionReplacement,
@@ -48,13 +49,24 @@ import {
   RichMentionText,
 } from './RichMentionText';
 
-interface ChatViewProps {
+export interface RawChatThread {
+  messages?: Record<string, ChatMessage>;
+  theme?: ChatThemeId;
+  wallpapers?: Record<string, string>;
+  mutedBy?: Record<string, boolean>;
+  acceptedBy?: Record<string, boolean>;
+  lastReadAt?: Record<string, number>;
+}
+
+export interface ChatViewProps {
   currentUser: FlostaUser;
   users: FlostaUser[];
   usersMap: Record<string, FlostaUser>;
   reels?: PostItem[];
   callLogs?: CallLogItem[];
   initialPartnerId?: string | null;
+  initialChatsMap?: Record<string, RawChatThread>;
+  initialGroupsMap?: Record<string, GroupChat>;
   onClose: () => void;
   onStartCall: (partnerId: string, mode: 'audio' | 'video') => void;
   onOpenProfile: (userId: string) => void;
@@ -63,15 +75,6 @@ interface ChatViewProps {
   onToggleBlockUser: (targetUserId: string) => Promise<void> | void;
   onOpenReport: (target: ReportTarget) => void;
   onRefreshGlobal?: () => Promise<void> | void;
-}
-
-interface RawChatThread {
-  messages?: Record<string, ChatMessage>;
-  theme?: ChatThemeId;
-  wallpapers?: Record<string, string>;
-  mutedBy?: Record<string, boolean>;
-  acceptedBy?: Record<string, boolean>;
-  lastReadAt?: Record<string, number>;
 }
 
 const CHAT_THEMES: Record<
@@ -234,6 +237,89 @@ const ViewOnceRingIcon: React.FC<{
   </svg>
 );
 
+// In-memory module cache for instantaneous 0ms chat loading across modal opens and transitions
+const moduleChatCache: Record<string, ChatMessage[]> = {};
+let moduleChatsMapCache: Record<string, RawChatThread> = {};
+let moduleGroupsMapCache: Record<string, GroupChat> = {};
+const moduleThreadMetaCache: Record<
+  string,
+  { theme?: ChatThemeId; wallpaper?: string; isMuted?: boolean }
+> = {};
+
+function getLocalThreadCache(threadPath: string): ChatMessage[] {
+  if (moduleChatCache[threadPath]?.length) {
+    return moduleChatCache[threadPath];
+  }
+  try {
+    const raw = localStorage.getItem(`flosta_thread_msgs_${threadPath}`);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        moduleChatCache[threadPath] = parsed;
+        return parsed;
+      }
+    }
+  } catch {
+    // Ignore storage parse error
+  }
+  return [];
+}
+
+function saveLocalThreadCache(threadPath: string, msgs: ChatMessage[]) {
+  if (!threadPath) return;
+  moduleChatCache[threadPath] = msgs;
+  try {
+    const slice = msgs.slice(-100);
+    localStorage.setItem(`flosta_thread_msgs_${threadPath}`, JSON.stringify(slice));
+  } catch {
+    // Ignore storage quota error
+  }
+}
+
+function extractThreadMessages(
+  target: { kind: 'dm' | 'group'; id: string } | null,
+  currentUserId: string,
+  cMap: Record<string, RawChatThread>,
+  gMap: Record<string, GroupChat>
+): ChatMessage[] {
+  if (!target) return [];
+  const threadPath =
+    target.kind === 'dm'
+      ? `chats/${getChatId(currentUserId, target.id)}`
+      : `groups/${target.id}`;
+
+  // 1. Try to extract from in-memory thread maps
+  if (target.kind === 'dm') {
+    const chatId = getChatId(currentUserId, target.id);
+    const thread = cMap[chatId] || moduleChatsMapCache[chatId];
+    if (thread?.messages) {
+      const sorted = Object.entries(thread.messages)
+        .map(([key, m]) => ({ ...m, id: m?.id || key, createdAt: m?.createdAt || 0 }))
+        .filter((m) => !m.deletedFor?.[currentUserId])
+        .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+      if (sorted.length > 0) {
+        saveLocalThreadCache(threadPath, sorted);
+        return sorted;
+      }
+    }
+  } else {
+    const grp = gMap[target.id] || moduleGroupsMapCache[target.id];
+    if (grp?.messages) {
+      const sorted = Object.entries(grp.messages)
+        .map(([key, m]) => ({ ...m, id: m?.id || key, createdAt: m?.createdAt || 0 }))
+        .filter((m) => !m.deletedFor?.[currentUserId])
+        .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+      if (sorted.length > 0) {
+        saveLocalThreadCache(threadPath, sorted);
+        return sorted;
+      }
+    }
+  }
+
+  // 2. Fall back to module cache / localStorage
+  return getLocalThreadCache(threadPath);
+}
+
 export const ChatView: React.FC<ChatViewProps> = ({
   currentUser,
   users,
@@ -241,6 +327,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
   reels = [],
   callLogs: _callLogs = [],
   initialPartnerId = null,
+  initialChatsMap,
+  initialGroupsMap,
   onClose,
   onStartCall,
   onOpenProfile,
@@ -250,6 +338,14 @@ export const ChatView: React.FC<ChatViewProps> = ({
   onOpenReport,
   onRefreshGlobal,
 }) => {
+  // Sync module cache if passed
+  if (initialChatsMap && Object.keys(initialChatsMap).length > 0) {
+    moduleChatsMapCache = { ...moduleChatsMapCache, ...initialChatsMap };
+  }
+  if (initialGroupsMap && Object.keys(initialGroupsMap).length > 0) {
+    moduleGroupsMapCache = { ...moduleGroupsMapCache, ...initialGroupsMap };
+  }
+
   const [sidebarTab, setSidebarTab] = useState<'chats' | 'requests'>('chats');
   const [contactSearch, setContactSearch] = useState('');
 
@@ -259,8 +355,12 @@ export const ChatView: React.FC<ChatViewProps> = ({
     id: string;
   } | null>(() => (initialPartnerId ? { kind: 'dm', id: initialPartnerId } : null));
 
-  const [chatsMap, setChatsMap] = useState<Record<string, RawChatThread>>({});
-  const [groupsMap, setGroupsMap] = useState<Record<string, GroupChat>>({});
+  const [chatsMap, setChatsMap] = useState<Record<string, RawChatThread>>(
+    () => initialChatsMap || moduleChatsMapCache || {}
+  );
+  const [groupsMap, setGroupsMap] = useState<Record<string, GroupChat>>(
+    () => initialGroupsMap || moduleGroupsMapCache || {}
+  );
   const [chatNotesMap, setChatNotesMap] = useState<Record<string, ChatNote>>({});
 
   // Instagram-style 24h Chat Notes Composer, Music & Quick Reply state
@@ -277,7 +377,17 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const [sendingNoteReply, setSendingNoteReply] = useState(false);
   const noteAudioRef = useRef<HTMLAudioElement | null>(null);
 
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  // Instantly extract messages synchronously from cache on mount if initialPartnerId is present
+  const [messages, setMessages] = useState<ChatMessage[]>(() => {
+    if (!initialPartnerId) return [];
+    const target = { kind: 'dm' as const, id: initialPartnerId };
+    return extractThreadMessages(
+      target,
+      currentUser.id,
+      initialChatsMap || moduleChatsMapCache || {},
+      initialGroupsMap || moduleGroupsMapCache || {}
+    );
+  });
   const [optimisticMsgs, setOptimisticMsgs] = useState<Array<{ path: string; msg: ChatMessage }>>([]);
   const [sendingMsgIds, setSendingMsgIds] = useState<Record<string, boolean>>({});
   const [failedMsgIds, setFailedMsgIds] = useState<Record<string, boolean>>({});
@@ -306,8 +416,22 @@ export const ChatView: React.FC<ChatViewProps> = ({
   // Chat / Group Details Page, Themes, Wallpapers & Mute state
   const [chatInfoOpen, setChatInfoOpen] = useState(false);
   const [appearanceSheetOpen, setAppearanceSheetOpen] = useState(false);
-  const [chatTheme, setChatTheme] = useState<ChatThemeId>('default');
-  const [chatWallpaper, setChatWallpaper] = useState<string>('');
+  const [chatTheme, setChatTheme] = useState<ChatThemeId>(() => {
+    if (!initialPartnerId) return 'default';
+    const threadPath = `chats/${getChatId(currentUser.id, initialPartnerId)}`;
+    const meta = moduleThreadMetaCache[threadPath];
+    if (meta?.theme) return meta.theme;
+    const t = (initialChatsMap || moduleChatsMapCache)?.[getChatId(currentUser.id, initialPartnerId)];
+    return t?.theme && CHAT_THEMES[t.theme] ? t.theme : 'default';
+  });
+  const [chatWallpaper, setChatWallpaper] = useState<string>(() => {
+    if (!initialPartnerId) return '';
+    const threadPath = `chats/${getChatId(currentUser.id, initialPartnerId)}`;
+    const meta = moduleThreadMetaCache[threadPath];
+    if (meta?.wallpaper) return meta.wallpaper;
+    const t = (initialChatsMap || moduleChatsMapCache)?.[getChatId(currentUser.id, initialPartnerId)];
+    return t?.wallpapers?.[currentUser.id] || '';
+  });
   const [uploadingWallpaper, setUploadingWallpaper] = useState(false);
   const [wallpaperError, setWallpaperError] = useState<string | null>(null);
   const [isMuted, setIsMuted] = useState(false);
@@ -336,14 +460,149 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const sidebarScrollRef = useRef<HTMLDivElement | null>(null);
   const threadScrollRef = useRef<HTMLDivElement | null>(null);
+  const [chatClosing, setChatClosing] = useState(false);
+  const [threadClosing, setThreadClosing] = useState(false);
+  const closeTimerRef = useRef<number | null>(null);
+  const threadCloseTimerRef = useRef<number | null>(null);
+  const threadOpenedAtRef = useRef<number>(Date.now());
+
+  useEffect(() => {
+    return () => {
+      if (closeTimerRef.current !== null) window.clearTimeout(closeTimerRef.current);
+      if (threadCloseTimerRef.current !== null) window.clearTimeout(threadCloseTimerRef.current);
+    };
+  }, []);
+
+  const handleAnimatedClose = useCallback(() => {
+    if (chatClosing) return;
+    setChatClosing(true);
+    closeTimerRef.current = window.setTimeout(() => {
+      closeTimerRef.current = null;
+      onClose();
+    }, 240);
+  }, [chatClosing, onClose]);
+
+  const handleAnimatedBackToList = useCallback(() => {
+    if (!activeTarget || threadClosing) return;
+    setThreadClosing(true);
+    threadCloseTimerRef.current = window.setTimeout(() => {
+      threadCloseTimerRef.current = null;
+      setThreadClosing(false);
+      setActiveTarget(null);
+    }, 240);
+  }, [activeTarget, threadClosing]);
+
+  const handleSidebarRefresh = useCallback(async () => {
+    try {
+      const [chatsSnap, groupsSnap, notesSnap] = await Promise.all([
+        get(ref(db, 'chats')),
+        get(ref(db, 'groups')),
+        get(ref(db, 'chatNotes')),
+      ]);
+      if (chatsSnap.exists()) {
+        setChatsMap((chatsSnap.val() || {}) as Record<string, RawChatThread>);
+      }
+      if (groupsSnap.exists()) {
+        setGroupsMap((groupsSnap.val() || {}) as Record<string, GroupChat>);
+      }
+      if (notesSnap.exists()) {
+        setChatNotesMap((notesSnap.val() || {}) as Record<string, ChatNote>);
+      }
+      await Promise.resolve(onRefreshGlobal?.());
+    } catch {
+      // Ignore refresh error
+    }
+  }, [onRefreshGlobal]);
+
+  const sidebarPtr = usePullToRefresh({
+    containerRef: sidebarScrollRef,
+    enabled:
+      !createGroupOpen &&
+      !activeViewOnceMsg &&
+      !pendingMediaDraft &&
+      !noteModalOpen &&
+      !activeFriendNote,
+    threshold: 75,
+    attachKey: sidebarTab,
+    onRefresh: handleSidebarRefresh,
+  });
+
+  const handleSelectTarget = useCallback(
+    (target: { kind: 'dm' | 'group'; id: string }) => {
+      const threadPath =
+        target.kind === 'dm'
+          ? `chats/${getChatId(currentUser.id, target.id)}`
+          : `groups/${target.id}`;
+
+      // 1. Instantly pre-hydrate messages synchronously before rendering new target
+      const instant = extractThreadMessages(target, currentUser.id, chatsMap, groupsMap);
+      if (instant.length > 0) {
+        setMessages(instant);
+      } else {
+        setMessages([]);
+      }
+
+      // 2. Pre-hydrate theme & wallpaper
+      const meta = moduleThreadMetaCache[threadPath];
+      if (meta?.theme) {
+        setChatTheme(meta.theme);
+      } else if (target.kind === 'dm') {
+        const t = chatsMap[getChatId(currentUser.id, target.id)];
+        setChatTheme(t?.theme && CHAT_THEMES[t.theme] ? t.theme : 'default');
+      } else {
+        const g = groupsMap[target.id];
+        setChatTheme(g?.theme && CHAT_THEMES[g.theme] ? g.theme : 'default');
+      }
+
+      if (meta?.wallpaper) {
+        setChatWallpaper(meta.wallpaper);
+      } else if (target.kind === 'dm') {
+        const t = chatsMap[getChatId(currentUser.id, target.id)];
+        setChatWallpaper(t?.wallpapers?.[currentUser.id] || '');
+      } else {
+        const g = groupsMap[target.id];
+        setChatWallpaper(g?.wallpapers?.[currentUser.id] || '');
+      }
+
+      if (meta?.isMuted !== undefined) {
+        setIsMuted(meta.isMuted);
+      }
+
+      setThreadClosing(false);
+      setActiveTarget(target);
+    },
+    [currentUser.id, chatsMap, groupsMap]
+  );
+
+  // Instantly position scroll at the latest message on frame 0 when entering
+  useLayoutEffect(() => {
+    if (activeTarget && bottomRef.current) {
+      bottomRef.current.scrollIntoView({ behavior: 'auto' });
+    }
+  }, [activeTarget]);
 
   useEffect(() => {
     if (initialPartnerId !== undefined && initialPartnerId !== null) {
-      setActiveTarget({ kind: 'dm', id: initialPartnerId });
+      handleSelectTarget({ kind: 'dm', id: initialPartnerId });
     }
-  }, [initialPartnerId]);
+  }, [initialPartnerId, handleSelectTarget]);
 
-  useBackHandler(Boolean(activeTarget), () => setActiveTarget(null));
+  // Keep module cache in sync if parent passed fresh summary maps
+  useEffect(() => {
+    if (initialChatsMap && Object.keys(initialChatsMap).length > 0) {
+      moduleChatsMapCache = { ...moduleChatsMapCache, ...initialChatsMap };
+      setChatsMap((prev) => (Object.keys(prev).length === 0 ? initialChatsMap : prev));
+    }
+  }, [initialChatsMap]);
+
+  useEffect(() => {
+    if (initialGroupsMap && Object.keys(initialGroupsMap).length > 0) {
+      moduleGroupsMapCache = { ...moduleGroupsMapCache, ...initialGroupsMap };
+      setGroupsMap((prev) => (Object.keys(prev).length === 0 ? initialGroupsMap : prev));
+    }
+  }, [initialGroupsMap]);
+
+  useBackHandler(Boolean(activeTarget), handleAnimatedBackToList);
   useBackHandler(chatInfoOpen, () => setChatInfoOpen(false));
   useBackHandler(appearanceSheetOpen, () => setAppearanceSheetOpen(false));
   useBackHandler(createGroupOpen, () => setCreateGroupOpen(false));
@@ -360,10 +619,14 @@ export const ChatView: React.FC<ChatViewProps> = ({
   // Listen to global chats, groups & 24h chatNotes metadata in RTDB
   useEffect(() => {
     const unsubChats = onValue(ref(db, 'chats'), (snap) => {
-      setChatsMap((snap.val() || {}) as Record<string, RawChatThread>);
+      const val = (snap.val() || {}) as Record<string, RawChatThread>;
+      moduleChatsMapCache = { ...moduleChatsMapCache, ...val };
+      setChatsMap(val);
     });
     const unsubGroups = onValue(ref(db, 'groups'), (snap) => {
-      setGroupsMap((snap.val() || {}) as Record<string, GroupChat>);
+      const val = (snap.val() || {}) as Record<string, GroupChat>;
+      moduleGroupsMapCache = { ...moduleGroupsMapCache, ...val };
+      setGroupsMap(val);
     });
     const unsubNotes = onValue(ref(db, 'chatNotes'), (snap) => {
       setChatNotesMap((snap.val() || {}) as Record<string, ChatNote>);
@@ -582,20 +845,57 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
   // Subscribe to messages, theme, and mute status for active thread
   useEffect(() => {
+    threadOpenedAtRef.current = Date.now();
+    setThreadClosing(false);
     setActionMsg(null);
     setSelectMode(false);
     setSelectedIds({});
     setChatInfoOpen(false);
     setAppearanceSheetOpen(false);
-    setChatTheme('default');
-    setChatWallpaper('');
     setWallpaperError(null);
-    setIsMuted(false);
 
     if (!threadBasePath) {
       setMessages([]);
       return;
     }
+
+    // Instantly hydrate from cache if messages state is empty
+    const instant = extractThreadMessages(activeTarget, currentUser.id, chatsMap, groupsMap);
+    if (instant.length > 0) {
+      setMessages((prev) => (prev.length > 0 ? prev : instant));
+      window.requestAnimationFrame(() => {
+        bottomRef.current?.scrollIntoView({ behavior: 'auto' });
+      });
+    }
+
+    // Pre-hydrate theme & wallpaper from cache
+    const cachedMeta = moduleThreadMetaCache[threadBasePath];
+    if (cachedMeta?.theme) {
+      setChatTheme(cachedMeta.theme);
+    } else if (activeTarget?.kind === 'dm') {
+      const t = chatsMap[getChatId(currentUser.id, activeTarget.id)];
+      if (t?.theme && CHAT_THEMES[t.theme]) setChatTheme(t.theme);
+    } else if (activeTarget?.kind === 'group') {
+      const g = groupsMap[activeTarget.id];
+      if (g?.theme && CHAT_THEMES[g.theme]) setChatTheme(g.theme);
+    }
+
+    if (cachedMeta?.wallpaper) {
+      setChatWallpaper(cachedMeta.wallpaper);
+    } else if (activeTarget?.kind === 'dm') {
+      const t = chatsMap[getChatId(currentUser.id, activeTarget.id)];
+      if (t?.wallpapers?.[currentUser.id]) setChatWallpaper(t.wallpapers[currentUser.id]);
+    } else if (activeTarget?.kind === 'group') {
+      const g = groupsMap[activeTarget.id];
+      if (g?.wallpapers?.[currentUser.id]) setChatWallpaper(g.wallpapers[currentUser.id]);
+    }
+
+    if (cachedMeta?.isMuted !== undefined) {
+      setIsMuted(cachedMeta.isMuted);
+    }
+
+    let isInitialLoad = true;
+    let prevMsgCount = instant.length;
 
     const unsubMsgs = onValue(ref(db, `${threadBasePath}/messages`), (snap) => {
       const val = (snap.val() || {}) as Record<string, ChatMessage>;
@@ -603,30 +903,55 @@ export const ChatView: React.FC<ChatViewProps> = ({
         .map(([key, m]) => ({ ...m, id: m?.id || key, createdAt: m?.createdAt || 0 }))
         .filter((m) => !m.deletedFor?.[currentUser.id])
         .sort((a, b) => a.createdAt - b.createdAt);
+
+      saveLocalThreadCache(threadBasePath, sorted);
       setMessages(sorted);
       const confirmedIds = new Set(sorted.map((m) => m.id));
       setOptimisticMsgs((prev) =>
         prev.filter((item) => item.path !== threadBasePath || !confirmedIds.has(item.msg.id))
       );
-      window.setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: 'smooth' }), 60);
+
+      const hasNewMessages = sorted.length > prevMsgCount;
+      const latestMsg = sorted[sorted.length - 1];
+      const scroller = threadScrollRef.current;
+      const isNearBottom = scroller
+        ? scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 140
+        : true;
+
+      const shouldInstantScroll = isInitialLoad;
+      if (
+        shouldInstantScroll ||
+        (hasNewMessages && (isNearBottom || latestMsg?.senderId === currentUser.id))
+      ) {
+        window.setTimeout(() => {
+          bottomRef.current?.scrollIntoView({ behavior: shouldInstantScroll ? 'auto' : 'smooth' });
+        }, 40);
+      }
+      isInitialLoad = false;
+      prevMsgCount = sorted.length;
     });
 
     const unsubTheme = onValue(ref(db, `${threadBasePath}/theme`), (snap) => {
       const themeVal = snap.val() as ChatThemeId | null;
-      if (themeVal && CHAT_THEMES[themeVal]) {
-        setChatTheme(themeVal);
-      } else {
-        setChatTheme('default');
-      }
+      const appliedTheme = themeVal && CHAT_THEMES[themeVal] ? themeVal : 'default';
+      setChatTheme(appliedTheme);
+      if (!moduleThreadMetaCache[threadBasePath]) moduleThreadMetaCache[threadBasePath] = {};
+      moduleThreadMetaCache[threadBasePath].theme = appliedTheme;
     });
 
     const unsubWallpaper = onValue(ref(db, `${threadBasePath}/wallpapers/${currentUser.id}`), (snap) => {
       const urlVal = snap.val();
-      setChatWallpaper(typeof urlVal === 'string' ? urlVal : '');
+      const appliedWp = typeof urlVal === 'string' ? urlVal : '';
+      setChatWallpaper(appliedWp);
+      if (!moduleThreadMetaCache[threadBasePath]) moduleThreadMetaCache[threadBasePath] = {};
+      moduleThreadMetaCache[threadBasePath].wallpaper = appliedWp;
     });
 
     const unsubMuted = onValue(ref(db, `${threadBasePath}/mutedBy/${currentUser.id}`), (snap) => {
-      setIsMuted(Boolean(snap.val()));
+      const muted = Boolean(snap.val());
+      setIsMuted(muted);
+      if (!moduleThreadMetaCache[threadBasePath]) moduleThreadMetaCache[threadBasePath] = {};
+      moduleThreadMetaCache[threadBasePath].isMuted = muted;
     });
 
     return () => {
@@ -635,7 +960,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
       unsubWallpaper();
       unsubMuted();
     };
-  }, [threadBasePath, currentUser.id]);
+  }, [threadBasePath, currentUser.id, activeTarget, chatsMap, groupsMap]);
 
   const displayedMessages = useMemo(() => {
     if (!threadBasePath) return messages;
@@ -1418,7 +1743,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
       stopNoteAudio();
       setActiveFriendNote(null);
       setNoteReplyDraft('');
-      setActiveTarget({ kind: 'dm', id: partnerUid });
+      handleSelectTarget({ kind: 'dm', id: partnerUid });
     } finally {
       setSendingNoteReply(false);
     }
@@ -1522,7 +1847,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
       setSelectedGroupMemberIds({});
       setGroupFriendSearch('');
       setSidebarTab('chats');
-      setActiveTarget({ kind: 'group', id: grpId });
+      handleSelectTarget({ kind: 'group', id: grpId });
     } finally {
       setCreatingGroup(false);
     }
@@ -1717,14 +2042,18 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const hasActiveConversation = Boolean(partner || activeGroup);
 
   return (
-    <div className="fixed inset-0 z-50 bg-black flex flex-col sm:flex-row">
+    <div
+      className={`fixed inset-0 z-50 bg-black flex flex-col sm:flex-row overscroll-y-none ${
+        chatClosing ? 'flosta-chat-exit' : 'flosta-chat-enter'
+      }`}
+    >
       {/* Contacts & Groups Sidebar */}
       <aside
         className={`${
           hasActiveConversation ? 'hidden sm:flex' : 'flex'
         } relative w-full sm:w-80 lg:w-96 flex-col border-l border-zinc-900 bg-zinc-950 h-full`}
       >
-        <div className="px-4 py-3.5 border-b border-zinc-900 flex items-center justify-between gap-2">
+        <div className="px-4 py-3.5 border-b border-zinc-900 flex items-center justify-between gap-2 shrink-0">
           <h2 className="text-base font-display font-bold text-white">المحادثات</h2>
           <div className="flex items-center gap-1.5">
             <button
@@ -1736,7 +2065,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
             </button>
             <button
               type="button"
-              onClick={onClose}
+              onClick={handleAnimatedClose}
               aria-label="إغلاق المحادثات"
               className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-full text-zinc-400 hover:text-white"
             >
@@ -1745,7 +2074,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
           </div>
         </div>
 
-        <div className="p-2.5 border-b border-zinc-900 space-y-2">
+        <div className="p-2.5 border-b border-zinc-900 space-y-2 shrink-0">
           {sidebarTab === 'requests' && (
             <div className="flex items-center justify-between px-1 py-1">
               <button
@@ -1915,7 +2244,19 @@ export const ChatView: React.FC<ChatViewProps> = ({
         )}
 
         <div className="relative flex-1 overflow-hidden flex flex-col mt-1">
-          <div ref={sidebarScrollRef} className="flex-1 overflow-y-auto divide-y divide-zinc-900/60">
+          {sidebarPtr.isPulling && (sidebarPtr.pullDistance > 15 || sidebarPtr.refreshing) && (
+            <PullToRefreshIndicator
+              pullDistance={sidebarPtr.pullDistance}
+              refreshing={sidebarPtr.refreshing}
+              threshold={75}
+              positioning="absolute"
+              topOffsetClass="top-2"
+            />
+          )}
+          <div
+            ref={sidebarScrollRef}
+            className="flex-1 overflow-y-auto overscroll-y-contain divide-y divide-zinc-900/60"
+          >
           {sidebarTab === 'chats' && (
             <>
               {/* Active Private Groups */}
@@ -1934,16 +2275,16 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       <button
                         key={grp.id}
                         type="button"
-                        onClick={() => setActiveTarget({ kind: 'group', id: grp.id })}
+                        onClick={() => handleSelectTarget({ kind: 'group', id: grp.id })}
                         className={`w-full flex items-center justify-between gap-2.5 px-4 py-3 text-right transition-colors ${
                           active ? 'bg-zinc-900' : 'hover:bg-zinc-900/50'
                         }`}
                       >
                         <div className="flex items-center gap-3 min-w-0 flex-1">
                           <Avatar src={grp.avatar} name={grp.name} size="md" />
-                          <div className="flex-1 min-w-0">
-                            <p className="text-sm font-bold text-white truncate">{grp.name}</p>
-                            <p className="text-xs text-sky-400 truncate mt-0.5">
+                          <div className="flex-1 min-w-0 flex flex-col gap-1">
+                            <p className="text-sm font-bold text-white leading-relaxed py-1 truncate">{grp.name}</p>
+                            <p className="text-xs text-sky-400 truncate">
                               {grpUnread > 0
                                 ? `${grpUnread === 1 ? 'رسالة جديدة' : `${grpUnread} رسائل جديدة`}`
                                 : `مجموعة خاصة · ${activeCount} أعضاء`}
@@ -1972,21 +2313,21 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   <button
                     key={user.id}
                     type="button"
-                    onClick={() => setActiveTarget({ kind: 'dm', id: user.id })}
+                    onClick={() => handleSelectTarget({ kind: 'dm', id: user.id })}
                     className={`w-full flex items-center justify-between gap-2.5 px-4 py-3 text-right transition-colors ${
                       active ? 'bg-zinc-900' : 'hover:bg-zinc-900/50'
                     }`}
                   >
                     <div className="flex items-center gap-3 min-w-0 flex-1">
                       <Avatar src={user.avatar} name={user.fullName} size="md" />
-                      <div className="flex-1 min-w-0">
+                      <div className="flex-1 min-w-0 flex flex-col gap-1">
                         <UserNameBadge
                           name={user.fullName}
                           verified={user.verified}
-                          className="text-sm font-bold text-white"
+                          className="text-sm font-bold text-white leading-relaxed py-1 truncate"
                         />
                         <p
-                          className={`text-xs truncate mt-0.5 emoji-native ${
+                          className={`text-xs truncate emoji-native ${
                             unreadCount > 0 ? 'font-bold text-white' : 'text-zinc-400'
                           }`}
                         >
@@ -2050,15 +2391,15 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       <button
                         key={grp.id}
                         type="button"
-                        onClick={() => setActiveTarget({ kind: 'group', id: grp.id })}
+                        onClick={() => handleSelectTarget({ kind: 'group', id: grp.id })}
                         className={`w-full flex items-center gap-3 px-4 py-3 text-right transition-colors ${
                           active ? 'bg-zinc-900' : 'hover:bg-zinc-900/50'
                         }`}
                       >
                         <Avatar src={grp.avatar} name={grp.name} size="md" />
-                        <div className="flex-1 min-w-0">
-                          <p className="text-sm font-bold text-white truncate">{grp.name}</p>
-                          <p className="text-xs text-amber-300 truncate mt-0.5">
+                        <div className="flex-1 min-w-0 flex flex-col gap-1">
+                          <p className="text-sm font-bold text-white leading-relaxed py-1 truncate">{grp.name}</p>
+                          <p className="text-xs text-amber-300 truncate">
                             أضافك @{inviter?.username || 'user'} لمجموعة (لستما صديقين)
                           </p>
                         </div>
@@ -2073,19 +2414,19 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       <button
                         key={user.id}
                         type="button"
-                        onClick={() => setActiveTarget({ kind: 'dm', id: user.id })}
+                        onClick={() => handleSelectTarget({ kind: 'dm', id: user.id })}
                         className={`w-full flex items-center gap-3 px-4 py-3 text-right transition-colors ${
                           active ? 'bg-zinc-900' : 'hover:bg-zinc-900/50'
                         }`}
                       >
                         <Avatar src={user.avatar} name={user.fullName} size="md" />
-                        <div className="flex-1 min-w-0">
+                        <div className="flex-1 min-w-0 flex flex-col gap-1">
                           <UserNameBadge
                             name={user.fullName}
                             verified={user.verified}
-                            className="text-sm font-bold text-white"
+                            className="text-sm font-bold text-white leading-relaxed py-1 truncate"
                           />
-                          <p className="text-xs text-sky-400 truncate mt-0.5">
+                          <p className="text-xs text-sky-400 truncate">
                             {reqMeta.lastPreview || `طلب مراسلة جديد · @${user.username}`}
                           </p>
                         </div>
@@ -2102,7 +2443,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
       {/* Active Conversation Pane */}
       <main
-        className={`${hasActiveConversation ? 'flex' : 'hidden sm:flex'} flex-1 flex-col h-full relative overflow-hidden ${
+        key={activeTarget ? `${activeTarget.kind}:${activeTarget.id}` : 'empty'}
+        data-no-ptr="true"
+        className={`${hasActiveConversation ? 'flex' : 'hidden sm:flex'} ${
+          threadClosing ? 'flosta-chat-exit' : hasActiveConversation ? 'flosta-chat-enter' : ''
+        } flex-1 flex-col h-full relative overflow-hidden ${
           chatWallpaper ? 'bg-black' : themeConfig.threadClass
         }`}
       >
@@ -2597,7 +2942,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   <div className="flex items-center gap-2 min-w-0">
                     <button
                       type="button"
-                      onClick={() => setActiveTarget(null)}
+                      onClick={handleAnimatedBackToList}
                       className="sm:hidden min-h-[40px] min-w-[40px] flex items-center justify-center text-zinc-300"
                       aria-label="رجوع"
                     >
@@ -2679,7 +3024,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     )}
                     <button
                       type="button"
-                      onClick={onClose}
+                      onClick={handleAnimatedClose}
                       aria-label="إغلاق"
                       className="hidden sm:flex min-h-[42px] min-w-[42px] items-center justify-center rounded-full text-zinc-400 hover:text-white hover:bg-zinc-900"
                     >
@@ -2690,7 +3035,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
               )}
 
               {/* Messages Thread */}
-              <div ref={threadScrollRef} className="relative z-10 flex-1 overflow-y-auto p-4 space-y-3">
+              <div
+                ref={threadScrollRef}
+                className="relative z-10 flex-1 overflow-y-auto overscroll-y-none p-4 space-y-3"
+              >
                 {displayedMessages.length === 0 && (
                   <div className="py-16 text-center max-w-xs mx-auto space-y-2">
                     <Avatar
@@ -2749,6 +3097,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
                         : Object.entries(msg.readBy || {}).some(([uid, val]) => uid !== currentUser.id && Boolean(val)) ||
                           Object.entries(msg.viewedBy || {}).some(([uid, val]) => uid !== currentUser.id && Boolean(val))));
 
+                  const isFreshMsg =
+                    Boolean(msg.localStatus) ||
+                    (msg.createdAt || 0) >= threadOpenedAtRef.current - 400;
+
                   return (
                     <div
                       key={msg.id}
@@ -2761,7 +3113,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       }}
                       className={`flex items-center gap-2.5 cursor-pointer ${
                         isMine ? 'justify-start' : 'justify-end'
-                      }`}
+                      } ${isFreshMsg ? 'flosta-msg-enter' : ''}`}
                     >
                       {selectMode && (
                         <div

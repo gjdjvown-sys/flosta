@@ -27,7 +27,7 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
   const { tr } = useAppPreferences();
   const listScrollRef = useRef<HTMLDivElement | null>(null);
 
-  const { pullDistance, refreshing } = usePullToRefresh({
+  const { pullDistance, refreshing, isPulling } = usePullToRefresh({
     containerRef: listScrollRef,
     enabled: true,
     onRefresh,
@@ -106,12 +106,14 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
           </div>
         )}
 
-        <PullToRefreshIndicator
-          pullDistance={pullDistance}
-          refreshing={refreshing}
-          positioning="absolute"
-          topOffsetClass="top-14"
-        />
+        {isPulling && (pullDistance > 15 || refreshing) && (
+          <PullToRefreshIndicator
+            pullDistance={pullDistance}
+            refreshing={refreshing}
+            positioning="absolute"
+            topOffsetClass="top-14"
+          />
+        )}
 
         {/* Scrollable Notifications Feed (Pull-to-Refresh triggers strictly at scrollTop === 0) */}
         <div

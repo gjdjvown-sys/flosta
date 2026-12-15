@@ -114,8 +114,8 @@ export const UserNameBadge: React.FC<{
   verified?: boolean;
   className?: string;
 }> = ({ name, verified, className = '' }) => (
-  <span className={`inline-flex items-center gap-1 min-w-0 ${className}`}>
-    <span className="truncate">{name}</span>
+  <span className={`inline-flex items-center gap-1 min-w-0 max-w-full ${className}`}>
+    <span className="truncate leading-relaxed py-0.5">{name}</span>
     {verified && <VerifiedBadge className="w-3.5 h-3.5 shrink-0" />}
   </span>
 );
