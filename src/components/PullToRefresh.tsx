@@ -217,7 +217,6 @@ export function PullToRefreshIndicator({
   topOffsetClass,
 }: PullToRefreshIndicatorProps) {
   const visible = refreshing || pullDistance > 6;
-  if (!visible) return null;
 
   const progress = Math.min(1, pullDistance / threshold);
   const translateY = refreshing ? 22 : Math.max(0, Math.min(56, pullDistance * 0.58));
@@ -233,11 +232,24 @@ export function PullToRefreshIndicator({
 
   return (
     <div
-      className={`${positioning} left-1/2 -translate-x-1/2 ${topOffsetClass || defaultTop} z-40 pointer-events-none select-none transition-opacity duration-150`}
-      style={{
-        transform: `translate(-50%, ${translateY}px) scale(${scale})`,
-        opacity,
-      }}
+      className={`${positioning} left-1/2 -translate-x-1/2 ${topOffsetClass || defaultTop} z-40 select-none transition-all duration-150`}
+      style={
+        visible
+          ? {
+              transform: `translate(-50%, ${translateY}px) scale(${scale})`,
+              opacity,
+              pointerEvents: 'none',
+              height: 'auto',
+              overflow: 'visible',
+            }
+          : {
+              opacity: 0,
+              height: 0,
+              overflow: 'hidden',
+              pointerEvents: 'none',
+              transform: 'translate(-50%, 0) scale(0.5)',
+            }
+      }
       aria-live="polite"
       aria-label="تحديث المحتوى"
     >

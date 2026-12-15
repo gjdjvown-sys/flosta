@@ -216,7 +216,7 @@ function canViewUserContent(
   target: FlostaUser | undefined
 ): boolean {
   if (!target) return false;
-  if (!target.isPrivate) return true;
+  if (target.isPrivate !== true) return true;
   if (!viewer) return false;
   if (target.id === viewer.id) return true;
   return Boolean(viewer.followingIds?.[target.id] || target.followerIds?.[viewer.id]);
@@ -721,14 +721,15 @@ export default function App() {
     if (posts.length === 0) return;
 
     const first500ReelsAsc = posts
-      .filter((p) => p.type === 'reel' && !p.isAiCatalog && !p.id.startsWith('ai_reel_'))
-      .sort((a, b) => a.createdAt - b.createdAt)
+      .filter((p) => p && p.type === 'reel' && !p.isAiCatalog && !(p.id || '').startsWith('ai_reel_'))
+      .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0))
       .slice(0, FIRST_REELS_BOOST_LIMIT);
 
     const batchUpdates: Record<string, unknown> = {};
 
     first500ReelsAsc.forEach((reel, idx) => {
       if (
+        !reel ||
         (reel.autoBoosted && (reel.baseLikesCount || 0) >= MIN_BOOSTED_REEL_LIKES) ||
         boostedReelsCheckedRef.current.has(reel.id)
       ) {
@@ -737,7 +738,7 @@ export default function App() {
       const currentLikesTotal =
         (reel.baseLikesCount || 0) + Object.keys(reel.likes || {}).length;
       const hasFanComments = Object.keys(reel.comments || {}).some((cid) =>
-        cid.startsWith('c_fan_')
+        String(cid || '').startsWith('c_fan_')
       );
       if (currentLikesTotal >= MIN_BOOSTED_REEL_LIKES && hasFanComments) {
         boostedReelsCheckedRef.current.add(reel.id);
@@ -1054,7 +1055,7 @@ export default function App() {
   const visiblePosts = useMemo(() => {
     if (!currentUser) return [];
     return posts.filter((p) => {
-      if (p.isAiCatalog || p.id.startsWith('ai_reel_')) return false;
+      if (!p || p.isAiCatalog || (p.id || '').startsWith('ai_reel_')) return false;
       const author = mergedUsersMap[p.userId];
       if (author?.isBanned) return false;
       if (currentUser.blockedIds?.[p.userId] || author?.blockedIds?.[currentUser.id]) return false;
@@ -1114,11 +1115,16 @@ export default function App() {
     () =>
       visiblePosts.filter(
         (p) =>
-          (p.type === 'reel' || p.mediaType === 'video') &&
-          p.mediaType === 'video' &&
-          Boolean(p.mediaUrl) &&
+          p &&
           !p.isAiCatalog &&
-          !p.id.startsWith('ai_reel_')
+          !(p.id || '').startsWith('ai_reel_') &&
+          (p.type === 'reel' ||
+            p.mediaType === 'video' ||
+            Boolean((p as any).videoUrl) ||
+            (p.mediaUrl &&
+              (p.mediaUrl.endsWith('.mp4') ||
+                p.mediaUrl.endsWith('.webm') ||
+                p.mediaUrl.includes('/video/'))))
       ),
     [visiblePosts]
   );
@@ -4142,7 +4148,7 @@ const AppPullToRefreshMain: React.FC<AppPullToRefreshMainProps> = ({
         pullDistance={pullDistance}
         refreshing={refreshing}
         positioning="fixed"
-        topOffsetClass={activeTab === 'home' ? 'top-14 lg:top-4' : 'top-3'}
+        topOffsetClass={activeTab === 'home' ? 'top-16' : 'top-14'}
       />
       <div
         className={isReelsTab ? 'flex-1 min-h-0 h-full w-full' : 'w-full'}
