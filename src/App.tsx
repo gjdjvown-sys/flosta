@@ -321,6 +321,10 @@ export default function App() {
   const [posts, setPosts] = useState<PostItem[]>(() => INITIAL_BOOT_DATA.posts);
   const [stories, setStories] = useState<StoryItem[]>(() => INITIAL_BOOT_DATA.stories);
   const [liveStreams, setLiveStreams] = useState<LiveStream[]>([]);
+  const [homeRefreshing, setHomeRefreshing] = useState(false);
+  const lastHomeTapAtRef = useRef(0);
+  const homeRefreshingRef = useRef(false);
+  const lastHomeSmartRefreshAtRef = useRef(0);
   const [notifications, setNotifications] = useState<PushNotificationItem[]>([]);
   const [chatsSummaryMap, setChatsSummaryMap] = useState<
     Record<
@@ -491,7 +495,7 @@ export default function App() {
   };
 
   const refreshFeedAndAccountData = async (
-    _scope: 'home' | 'reels' | 'profile' | 'search' | 'all' = 'all'
+    scope: 'home' | 'reels' | 'profile' | 'search' | 'all' = 'all'
   ) => {
     const uid = activeUid;
     const tasks: Promise<unknown>[] = [
@@ -528,7 +532,7 @@ export default function App() {
       }),
     ];
 
-    if (uid) {
+    if (uid && scope !== 'home') {
       tasks.push(
         get(ref(db, `notifications/${uid}`)).then((snap) => {
           const val = (snap.val() || {}) as Record<string, PushNotificationItem>;
@@ -544,11 +548,51 @@ export default function App() {
     }
 
     await Promise.allSettled(tasks);
-    if (uid) {
+    if (uid && scope !== 'home') {
       const saved = readStoredSavedAccounts().find((a) => a.id === uid);
       if (saved?.sessionToken) {
         refreshDeviceToken(uid, saved.sessionToken);
       }
+    }
+  };
+
+  const triggerSmartHomeRefresh = async () => {
+    const now = Date.now();
+    mainScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+    if (homeRefreshingRef.current) return;
+    if (now - lastHomeSmartRefreshAtRef.current < 2000) return;
+
+    homeRefreshingRef.current = true;
+    lastHomeSmartRefreshAtRef.current = now;
+    setHomeRefreshing(true);
+    setFeedRenderLimit(INITIAL_FEED_BATCH);
+
+    try {
+      await Promise.allSettled([
+        refreshFeedAndAccountData('home'),
+        new Promise<void>((resolve) => window.setTimeout(resolve, 450)),
+      ]);
+    } finally {
+      homeRefreshingRef.current = false;
+      setHomeRefreshing(false);
+    }
+  };
+
+  const handleHomeNavClick = () => {
+    const now = Date.now();
+    if (activeTab !== 'home') {
+      lastHomeTapAtRef.current = now;
+      navigateToScreen('home', null);
+      return;
+    }
+
+    const isDoubleTap = now - lastHomeTapAtRef.current <= 420;
+    if (isDoubleTap) {
+      lastHomeTapAtRef.current = 0;
+      void triggerSmartHomeRefresh();
+    } else {
+      lastHomeTapAtRef.current = now;
+      mainScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
     }
   };
 
@@ -3005,6 +3049,10 @@ export default function App() {
                 key={item.id}
                 type="button"
                 onClick={() => {
+                  if (item.id === 'home') {
+                    handleHomeNavClick();
+                    return;
+                  }
                   if (activeTab === item.id && (item.id !== 'profile' || !viewedProfileId)) {
                     if (item.id === 'reels') {
                       window.dispatchEvent(new CustomEvent('flosta:reels-refresh'));
@@ -3324,7 +3372,7 @@ export default function App() {
               !addAccountOpen &&
               !reportDecisionModal &&
               !incomingBattleInvite &&
-              (activeTab === 'home' || activeTab === 'profile' || activeTab === 'search')
+              (activeTab === 'profile' || activeTab === 'search')
           )}
           activeTab={activeTab}
           onRefresh={() =>
@@ -3335,6 +3383,14 @@ export default function App() {
         >
           {activeTab === 'home' && (
             <div className="max-w-[540px] mx-auto w-full">
+              {homeRefreshing && (
+                <div className="py-2 flex items-center justify-center">
+                  <div className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-[11px] font-semibold text-zinc-700 dark:text-zinc-200 shadow-sm">
+                    <span className="w-3.5 h-3.5 rounded-full border-2 border-[#0095F6] border-t-transparent animate-spin" />
+                    <span>{tr('جاري تحديث الرئيسية...', 'Refreshing Home...')}</span>
+                  </div>
+                </div>
+              )}
               {/* Stories & Live Streams Horizontal Bar */}
               <div className="px-3 py-3 border-b border-zinc-200 dark:border-zinc-900 flex items-center gap-3.5 overflow-x-auto no-scrollbar">
                 {/* Active Live Streams First */}
@@ -3578,12 +3634,7 @@ export default function App() {
       <nav className="lg:hidden shrink-0 z-30 h-14 bg-white/95 dark:bg-black/95 backdrop-blur-xl border-t border-zinc-200 dark:border-zinc-900 grid grid-cols-5 items-center">
         <button
           type="button"
-          onClick={() => {
-            if (activeTab === 'home') {
-              mainScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
-            }
-            navigateToScreen('home', null);
-          }}
+          onClick={handleHomeNavClick}
           aria-label={tr('الرئيسية', 'Home')}
           className={`relative h-full flex items-center justify-center transition-colors ${
             activeTab === 'home' ? 'text-zinc-900 dark:text-white' : 'text-zinc-400 dark:text-zinc-500'
@@ -4434,13 +4485,15 @@ const AppPullToRefreshMain: React.FC<AppPullToRefreshMainProps> = ({
           : 'overflow-y-auto overflow-x-hidden overscroll-y-contain pb-4 lg:pb-6'
       }`}
     >
-      <PullToRefreshIndicator
-        pullDistance={pullDistance}
-        refreshing={refreshing}
-        threshold={80}
-        positioning="fixed"
-        topOffsetClass={activeTab === 'home' ? 'top-16' : 'top-14'}
-      />
+      {enabled && (
+        <PullToRefreshIndicator
+          pullDistance={pullDistance}
+          refreshing={refreshing}
+          threshold={80}
+          positioning="fixed"
+          topOffsetClass={activeTab === 'home' ? 'top-16' : 'top-14'}
+        />
+      )}
       <div
         className={isReelsTab ? 'flex-1 min-h-0 h-full w-full' : 'w-full'}
         style={{

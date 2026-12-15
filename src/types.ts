@@ -102,6 +102,8 @@ export interface StoryTextLayer {
   fontId: StoryFontId;
   color: string;
   bgStyle: StoryTextBgStyle;
+  shadowEnabled?: boolean;
+  shadowColor?: string;
   align?: 'right' | 'center' | 'left';
 }
 

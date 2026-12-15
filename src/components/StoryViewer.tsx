@@ -796,7 +796,10 @@ export const StoryViewer: React.FC<StoryViewerProps> = ({
         {/* Story Text Layers (Instagram-style positioned, scaled, rotated, font-styled) */}
         {currentStory.textLayers && currentStory.textLayers.length > 0 ? (
           currentStory.textLayers.map((layer) => {
-            const visuals = getStoryTextVisuals(layer.bgStyle, layer.color);
+            const visuals = getStoryTextVisuals(layer.bgStyle, layer.color, {
+              shadowEnabled: layer.shadowEnabled,
+              shadowColor: layer.shadowColor,
+            });
             const fontCls = getStoryFontClass(layer.fontId);
             const alignCls =
               layer.align === 'right'

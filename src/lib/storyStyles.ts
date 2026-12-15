@@ -50,11 +50,33 @@ export function getStoryFontClass(fontId?: StoryFontId): string {
 
 const LIGHT_HEX = new Set(['#FFFFFF', '#F59E0B', '#22D3EE', '#10B981']);
 
+function hexToRgba(hex: string, alpha: number): string {
+  const clean = hex.replace('#', '').trim();
+  const full =
+    clean.length === 3
+      ? clean
+          .split('')
+          .map((c) => c + c)
+          .join('')
+      : clean;
+  if (!/^[0-9a-fA-F]{6}$/.test(full)) {
+    return `rgba(0,0,0,${alpha})`;
+  }
+  const r = parseInt(full.slice(0, 2), 16);
+  const g = parseInt(full.slice(2, 4), 16);
+  const b = parseInt(full.slice(4, 6), 16);
+  return `rgba(${r},${g},${b},${alpha})`;
+}
+
 export function getStoryTextVisuals(
   bgStyle: StoryTextBgStyle = 'clean',
-  color = '#FFFFFF'
+  color = '#FFFFFF',
+  options?: { shadowEnabled?: boolean; shadowColor?: string }
 ): { boxClass: string; inlineStyle: React.CSSProperties } {
   const upper = color.toUpperCase();
+  const shadowHex = options?.shadowColor || '#000000';
+  const hasExplicitShadow = options?.shadowEnabled !== undefined;
+  const shadowOn = options?.shadowEnabled === true;
 
   if (bgStyle === 'solid') {
     const contrast = LIGHT_HEX.has(upper) ? '#09090B' : '#FFFFFF';
@@ -63,24 +85,61 @@ export function getStoryTextVisuals(
       inlineStyle: {
         backgroundColor: color,
         color: contrast,
+        ...(shadowOn
+          ? { boxShadow: `0 6px 20px ${hexToRgba(shadowHex, 0.68)}` }
+          : {}),
       },
     };
   }
 
   if (bgStyle === 'dark') {
+    if (hasExplicitShadow && !shadowOn) {
+      return {
+        boxClass: 'px-2 py-1',
+        inlineStyle: {
+          color,
+          textShadow: 'none',
+        },
+      };
+    }
+    const bgAlpha = shadowHex.toUpperCase() === '#FFFFFF' ? 0.78 : 0.62;
     return {
-      boxClass: 'px-4 py-1.5 rounded-2xl bg-black/60 backdrop-blur-md shadow-lg',
-      inlineStyle: { color },
+      boxClass: 'px-4 py-1.5 rounded-2xl backdrop-blur-md shadow-lg',
+      inlineStyle: {
+        color,
+        backgroundColor: hexToRgba(shadowHex, bgAlpha),
+      },
     };
   }
 
   if (bgStyle === 'neon') {
-    const glowColor = upper === '#000000' ? '#0095F6' : color;
+    const baseGlow = upper === '#000000' ? '#0095F6' : color;
+    const glowColor = shadowOn && options?.shadowColor ? shadowHex : baseGlow;
     return {
       boxClass: 'px-2 py-1',
       inlineStyle: {
         color: '#FFFFFF',
         textShadow: `0 0 7px ${glowColor}, 0 0 18px ${glowColor}, 0 0 34px ${glowColor}`,
+      },
+    };
+  }
+
+  if (hasExplicitShadow && !shadowOn) {
+    return {
+      boxClass: 'px-2 py-1',
+      inlineStyle: {
+        color,
+        textShadow: 'none',
+      },
+    };
+  }
+
+  if (shadowOn) {
+    return {
+      boxClass: 'px-2 py-1',
+      inlineStyle: {
+        color,
+        textShadow: `0 2px 12px ${hexToRgba(shadowHex, 0.94)}, 0 1px 4px ${hexToRgba(shadowHex, 0.96)}`,
       },
     };
   }

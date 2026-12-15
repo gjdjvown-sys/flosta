@@ -110,7 +110,7 @@ const QUESTION_CARD_COLORS = ['#FFFFFF', '#18181B', '#0095F6', '#E11D48', '#8B5C
 const TEXT_BG_STYLES: StoryTextBgStyle[] = ['clean', 'dark', 'solid', 'neon'];
 const TEXT_BG_LABELS: Record<StoryTextBgStyle, string> = {
   clean: 'بدون خلفية',
-  dark: 'إطار داكن',
+  dark: 'خلفية شفافة',
   solid: 'خلفية بارزة',
   neon: 'توهج نيون',
 };
@@ -193,7 +193,10 @@ export const CreateModal: React.FC<CreateModalProps> = ({
   const [draftText, setDraftText] = useState('');
   const [draftFont, setDraftFont] = useState<StoryFontId>('modern');
   const [draftColor, setDraftColor] = useState('#FFFFFF');
-  const [draftBgStyle, setDraftBgStyle] = useState<StoryTextBgStyle>('dark');
+  const [draftBgStyle, setDraftBgStyle] = useState<StoryTextBgStyle>('clean');
+  const [draftShadowEnabled, setDraftShadowEnabled] = useState(false);
+  const [draftShadowColor, setDraftShadowColor] = useState('#000000');
+  const [colorTarget, setColorTarget] = useState<'text' | 'shadow'>('text');
   const [draftAlign, setDraftAlign] = useState<'right' | 'center' | 'left'>('center');
   const [draftScale, setDraftScale] = useState(1.1);
 
@@ -549,7 +552,10 @@ export const CreateModal: React.FC<CreateModalProps> = ({
     setDraftText('');
     setDraftFont('modern');
     setDraftColor('#FFFFFF');
-    setDraftBgStyle('dark');
+    setDraftBgStyle('clean');
+    setDraftShadowEnabled(false);
+    setDraftShadowColor('#000000');
+    setColorTarget('text');
     setDraftAlign('center');
     setDraftScale(1.1);
     setStoryTool('none');
@@ -563,6 +569,9 @@ export const CreateModal: React.FC<CreateModalProps> = ({
     setDraftFont(layer.fontId);
     setDraftColor(layer.color);
     setDraftBgStyle(layer.bgStyle);
+    setDraftShadowEnabled(layer.shadowEnabled ?? layer.bgStyle === 'dark');
+    setDraftShadowColor(layer.shadowColor || '#000000');
+    setColorTarget('text');
     setDraftAlign(layer.align || 'center');
     setDraftScale(layer.scale);
     setStoryTool('none');
@@ -590,6 +599,8 @@ export const CreateModal: React.FC<CreateModalProps> = ({
                 fontId: draftFont,
                 color: draftColor,
                 bgStyle: draftBgStyle,
+                shadowEnabled: draftShadowEnabled,
+                shadowColor: draftShadowColor,
                 align: draftAlign,
                 scale: draftScale,
               }
@@ -611,6 +622,8 @@ export const CreateModal: React.FC<CreateModalProps> = ({
         fontId: draftFont,
         color: draftColor,
         bgStyle: draftBgStyle,
+        shadowEnabled: draftShadowEnabled,
+        shadowColor: draftShadowColor,
         align: draftAlign,
       };
       setTextLayers((prev) => [...prev, newLayer]);
@@ -1163,7 +1176,10 @@ export const CreateModal: React.FC<CreateModalProps> = ({
   // FULL-SCREEN 9:16 INSTAGRAM STORY STUDIO (when media/text story is active)
   // =========================================================================
   if (kind === 'story' && hasStoryCanvasReady) {
-    const draftVisuals = getStoryTextVisuals(draftBgStyle, draftColor);
+    const draftVisuals = getStoryTextVisuals(draftBgStyle, draftColor, {
+      shadowEnabled: draftShadowEnabled,
+      shadowColor: draftShadowColor,
+    });
     const draftFontClass = getStoryFontClass(draftFont);
 
     return (
@@ -1385,7 +1401,10 @@ export const CreateModal: React.FC<CreateModalProps> = ({
             {textLayers.map((layer) => {
               const isSelected =
                 selectedElement?.kind === 'text' && selectedElement.id === layer.id;
-              const visuals = getStoryTextVisuals(layer.bgStyle, layer.color);
+              const visuals = getStoryTextVisuals(layer.bgStyle, layer.color, {
+                shadowEnabled: layer.shadowEnabled,
+                shadowColor: layer.shadowColor,
+              });
               const fontCls = getStoryFontClass(layer.fontId);
               const alignCls =
                 layer.align === 'right'
@@ -2039,21 +2058,55 @@ export const CreateModal: React.FC<CreateModalProps> = ({
                     إلغاء
                   </button>
 
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-1.5 flex-wrap justify-center">
                     {/* Text Style Cycle Button */}
                     <button
                       type="button"
                       onClick={() =>
                         setDraftBgStyle((cur) => {
                           const idx = TEXT_BG_STYLES.indexOf(cur);
-                          return TEXT_BG_STYLES[(idx + 1) % TEXT_BG_STYLES.length];
+                          const next = TEXT_BG_STYLES[(idx + 1) % TEXT_BG_STYLES.length];
+                          if (next === 'dark') {
+                            setDraftShadowEnabled(true);
+                          }
+                          return next;
                         })
                       }
                       title={TEXT_BG_LABELS[draftBgStyle]}
-                      className="h-9 px-3 rounded-full bg-white/15 border border-white/25 text-white text-xs font-bold flex items-center gap-1.5"
+                      className="h-9 px-2.5 rounded-full bg-white/15 border border-white/25 text-white text-[11px] font-bold flex items-center gap-1.5"
                     >
                       <span className="px-1.5 py-0.5 rounded bg-white text-black text-[10px]">A</span>
                       <span>{TEXT_BG_LABELS[draftBgStyle]}</span>
+                    </button>
+
+                    {/* Toggle Shadow / Backdrop Behind Text */}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDraftShadowEnabled((prev) => {
+                          const next = !prev;
+                          if (!next && draftBgStyle === 'dark') {
+                            setDraftBgStyle('clean');
+                          }
+                          if (!next && colorTarget === 'shadow') {
+                            setColorTarget('text');
+                          }
+                          return next;
+                        });
+                      }}
+                      className={`h-9 px-2.5 rounded-full border text-[11px] font-bold flex items-center gap-1.5 transition-colors ${
+                        draftShadowEnabled
+                          ? 'bg-sky-500/25 border-sky-400 text-white'
+                          : 'bg-white/10 border-white/20 text-zinc-200 hover:bg-white/20'
+                      }`}
+                    >
+                      <span
+                        className="w-3 h-3 rounded-full border border-white/60 shrink-0"
+                        style={{
+                          backgroundColor: draftShadowEnabled ? draftShadowColor : 'transparent',
+                        }}
+                      />
+                      <span>{draftShadowEnabled ? 'إزالة الخيال' : 'إضافة خيال'}</span>
                     </button>
 
                     {/* Text Align Cycle Button */}
@@ -2168,22 +2221,72 @@ export const CreateModal: React.FC<CreateModalProps> = ({
                     })}
                   </div>
 
+                  {/* Color Target Toggle: Text Color vs Shadow/Backdrop Color */}
+                  <div className="flex items-center justify-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setColorTarget('text')}
+                      className={`px-3 py-1 rounded-full text-[11px] font-bold border flex items-center gap-1.5 transition-colors ${
+                        colorTarget === 'text'
+                          ? 'bg-white text-black border-white'
+                          : 'bg-black/60 text-zinc-200 border-white/25 hover:bg-black/80'
+                      }`}
+                    >
+                      <span
+                        className="w-3 h-3 rounded-full border border-black/30"
+                        style={{ backgroundColor: draftColor }}
+                      />
+                      <span>لون النص</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDraftShadowEnabled(true);
+                        setColorTarget('shadow');
+                      }}
+                      className={`px-3 py-1 rounded-full text-[11px] font-bold border flex items-center gap-1.5 transition-colors ${
+                        colorTarget === 'shadow'
+                          ? 'bg-white text-black border-white'
+                          : 'bg-black/60 text-zinc-200 border-white/25 hover:bg-black/80'
+                      }`}
+                    >
+                      <span
+                        className="w-3 h-3 rounded-full border border-white/40"
+                        style={{ backgroundColor: draftShadowColor }}
+                      />
+                      <span>لون الخيال</span>
+                    </button>
+                  </div>
+
                   {/* Instagram Color Dots Row */}
                   <div className="flex items-center justify-center gap-2 overflow-x-auto no-scrollbar py-1">
-                    {STORY_COLORS.map((c) => (
-                      <button
-                        key={c}
-                        type="button"
-                        onClick={() => setDraftColor(c)}
-                        aria-label={`لون الخط ${c}`}
-                        style={{ backgroundColor: c }}
-                        className={`w-7 h-7 rounded-full border-2 shrink-0 transition-transform ${
-                          draftColor === c
-                            ? 'border-white scale-115 ring-2 ring-sky-400'
-                            : 'border-white/50'
-                        }`}
-                      />
-                    ))}
+                    {STORY_COLORS.map((c) => {
+                      const activeColor = colorTarget === 'shadow' ? draftShadowColor : draftColor;
+                      return (
+                        <button
+                          key={c}
+                          type="button"
+                          onClick={() => {
+                            if (colorTarget === 'shadow') {
+                              setDraftShadowEnabled(true);
+                              setDraftShadowColor(c);
+                            } else {
+                              setDraftColor(c);
+                            }
+                          }}
+                          aria-label={
+                            colorTarget === 'shadow' ? `لون الخيال ${c}` : `لون الخط ${c}`
+                          }
+                          style={{ backgroundColor: c }}
+                          className={`w-7 h-7 rounded-full border-2 shrink-0 transition-transform ${
+                            activeColor === c
+                              ? 'border-white scale-115 ring-2 ring-sky-400'
+                              : 'border-white/50'
+                          }`}
+                        />
+                      );
+                    })}
                   </div>
                 </div>
               </div>

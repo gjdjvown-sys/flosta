@@ -40,7 +40,6 @@ import {
   SparkIcon,
   VideoCallIcon,
 } from './Icons';
-import { PullToRefreshIndicator, usePullToRefresh } from './PullToRefresh';
 import { ReportTarget } from './ReportModal';
 import {
   applyMentionReplacement,
@@ -580,58 +579,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
     return `groups/${activeTarget.id}`;
   }, [activeTarget, currentUser.id]);
-
-  const handleRefreshChats = async () => {
-    const tasks: Promise<unknown>[] = [
-      get(ref(db, 'chats')).then((snap) => {
-        setChatsMap((snap.val() || {}) as Record<string, RawChatThread>);
-      }),
-      get(ref(db, 'groups')).then((snap) => {
-        setGroupsMap((snap.val() || {}) as Record<string, GroupChat>);
-      }),
-      get(ref(db, 'chatNotes')).then((snap) => {
-        setChatNotesMap((snap.val() || {}) as Record<string, ChatNote>);
-      }),
-    ];
-    if (threadBasePath) {
-      tasks.push(
-        get(ref(db, `${threadBasePath}/messages`)).then((snap) => {
-          const val = (snap.val() || {}) as Record<string, ChatMessage>;
-          const sorted = Object.entries(val)
-            .map(([key, m]) => ({ ...m, id: m?.id || key, createdAt: m?.createdAt || 0 }))
-            .filter((m) => !m.deletedFor?.[currentUser.id])
-            .sort((a, b) => a.createdAt - b.createdAt);
-          setMessages(sorted);
-        })
-      );
-    }
-    if (onRefreshGlobal) {
-      tasks.push(Promise.resolve(onRefreshGlobal()));
-    }
-    await Promise.allSettled(tasks);
-  };
-
-  const sidebarPtr = usePullToRefresh({
-    containerRef: sidebarScrollRef,
-    enabled: !createGroupOpen && !activeViewOnceMsg && !pendingMediaDraft,
-    attachKey: `${sidebarTab}-${Boolean(partner || activeGroup)}`,
-    onRefresh: handleRefreshChats,
-  });
-
-  const threadPtr = usePullToRefresh({
-    containerRef: threadScrollRef,
-    enabled: Boolean(
-      (partner || activeGroup) &&
-        !chatInfoOpen &&
-        !appearanceSheetOpen &&
-        !createGroupOpen &&
-        !activeViewOnceMsg &&
-        !pendingMediaDraft &&
-        !actionMsg
-    ),
-    attachKey: `${threadBasePath || 'none'}-${chatInfoOpen}`,
-    onRefresh: handleRefreshChats,
-  });
 
   // Subscribe to messages, theme, and mute status for active thread
   useEffect(() => {
@@ -1968,12 +1915,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
         )}
 
         <div className="relative flex-1 overflow-hidden flex flex-col mt-1">
-          <PullToRefreshIndicator
-            pullDistance={sidebarPtr.pullDistance}
-            refreshing={sidebarPtr.refreshing}
-            positioning="absolute"
-            topOffsetClass="top-2"
-          />
           <div ref={sidebarScrollRef} className="flex-1 overflow-y-auto divide-y divide-zinc-900/60">
           {sidebarTab === 'chats' && (
             <>
@@ -2749,12 +2690,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
               )}
 
               {/* Messages Thread */}
-              <PullToRefreshIndicator
-                pullDistance={threadPtr.pullDistance}
-                refreshing={threadPtr.refreshing}
-                positioning="absolute"
-                topOffsetClass="top-16"
-              />
               <div ref={threadScrollRef} className="relative z-10 flex-1 overflow-y-auto p-4 space-y-3">
                 {displayedMessages.length === 0 && (
                   <div className="py-16 text-center max-w-xs mx-auto space-y-2">
