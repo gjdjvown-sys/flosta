@@ -8,16 +8,56 @@ export interface StackEntry {
 const stack: StackEntry[] = [];
 let seq = 0;
 let listenerAttached = false;
-let closingFromPopstateId: string | null = null;
+let currentHistoryDepth = 0;
+let pendingSyntheticBacks = 0;
+let reconcileScheduled = false;
+
+function scheduleReconcile() {
+  if (reconcileScheduled || typeof window === 'undefined') return;
+  reconcileScheduled = true;
+  queueMicrotask(() => {
+    reconcileScheduled = false;
+    const targetDepth = stack.length;
+    const diff = targetDepth - currentHistoryDepth;
+    if (diff > 0) {
+      for (let i = 0; i < diff; i += 1) {
+        currentHistoryDepth += 1;
+        try {
+          window.history.pushState(
+            { ...(window.history.state || {}), flostaDepth: currentHistoryDepth },
+            ''
+          );
+        } catch {
+          // Ignore history pushState restriction in sandboxed frames
+        }
+      }
+    } else if (diff < 0) {
+      pendingSyntheticBacks += 1;
+      currentHistoryDepth = targetDepth;
+      try {
+        window.history.go(diff);
+      } catch {
+        pendingSyntheticBacks = Math.max(0, pendingSyntheticBacks - 1);
+      }
+    }
+  });
+}
 
 function ensurePopstateListener() {
   if (listenerAttached || typeof window === 'undefined') return;
   listenerAttached = true;
 
   window.addEventListener('popstate', () => {
+    if (pendingSyntheticBacks > 0) {
+      pendingSyntheticBacks -= 1;
+      return;
+    }
+
+    currentHistoryDepth = Math.max(0, currentHistoryDepth - 1);
+
     const top = stack.pop();
     if (!top) return;
-    closingFromPopstateId = top.id;
+
     let shouldStayArmed = false;
     try {
       const result = top.close();
@@ -27,30 +67,17 @@ function ensurePopstateListener() {
     } finally {
       if (shouldStayArmed) {
         stack.push(top);
-        try {
-          window.history.pushState(
-            { ...(window.history.state || {}), flostaBackId: top.id },
-            ''
-          );
-        } catch {
-          // Ignore history pushState restriction in sandboxed frames
-        }
-        closingFromPopstateId = null;
-      } else {
-        window.setTimeout(() => {
-          if (closingFromPopstateId === top.id) {
-            closingFromPopstateId = null;
-          }
-        }, 0);
+        scheduleReconcile();
       }
     }
   });
 }
 
 /**
- * Registers a LIFO overlay/modal with browser/Android WebView history so pressing
- * the hardware Back button closes only the topmost active layer step-by-step.
- * Returning `false` from `onClose` re-arms the guard in-place without popping out.
+ * Registers a LIFO overlay/modal/screen with browser & Android WebView history so
+ * pressing the hardware Back button navigates step-by-step instead of exiting.
+ * Uses a coalesced depth reconciler so simultaneous unmounts and mounts never
+ * collide with asynchronous popstate events.
  */
 export function useBackHandler(isOpen: boolean, onClose: () => void | boolean) {
   const onCloseRef = useRef(onClose);
@@ -67,29 +94,13 @@ export function useBackHandler(isOpen: boolean, onClose: () => void | boolean) {
     };
 
     stack.push(entry);
-    try {
-      window.history.pushState(
-        { ...(window.history.state || {}), flostaBackId: entryId },
-        ''
-      );
-    } catch {
-      // Ignore history pushState restriction in sandboxed frames
-    }
+    scheduleReconcile();
 
     return () => {
       const idx = stack.findIndex((e) => e.id === entryId);
       if (idx !== -1) {
         stack.splice(idx, 1);
-        if (
-          closingFromPopstateId !== entryId &&
-          window.history.state?.flostaBackId === entryId
-        ) {
-          try {
-            window.history.back();
-          } catch {
-            // Ignore history back error
-          }
-        }
+        scheduleReconcile();
       }
     };
   }, [isOpen]);

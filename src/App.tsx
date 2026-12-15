@@ -340,6 +340,8 @@ export default function App() {
   // Navigation & overlays
   const [activeTab, setActiveTab] = useState<NavTab>('home');
   const [viewedProfileId, setViewedProfileId] = useState<string | null>(null);
+  const [navTrail, setNavTrail] = useState<Array<{ tab: NavTab; viewedProfileId: string | null }>>([]);
+  const [reelsBackRefreshed, setReelsBackRefreshed] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
   const [createInitialKind, setCreateInitialKind] = useState<'post' | 'reel' | 'story'>('post');
   const [sharedQaDraft, setSharedQaDraft] = useState<SharedQaDraft | null>(null);
@@ -348,7 +350,6 @@ export default function App() {
   const storyQuickInputRef = useRef<HTMLInputElement | null>(null);
   const createQuickInputRef = useRef<HTMLInputElement | null>(null);
   const createQuickKindRef = useRef<'post' | 'reel' | null>(null);
-  const lastReelsBackPressRef = useRef<number>(0);
   const mainScrollRef = useRef<HTMLDivElement | null>(null);
   const [reportTarget, setReportTarget] = useState<ReportTarget | null>(null);
   const [chatOpen, setChatOpen] = useState(false);
@@ -656,10 +657,53 @@ export default function App() {
 
   useEffect(() => {
     if (activeTab !== 'reels') {
-      lastReelsBackPressRef.current = 0;
+      setReelsBackRefreshed(false);
       setFocusedReelPostId(null);
     }
   }, [activeTab]);
+
+  const navigateToScreen = (nextTab: NavTab, nextProfileId: string | null = null) => {
+    if (nextTab === activeTab && nextProfileId === viewedProfileId) {
+      return;
+    }
+    if (nextTab === 'home' && nextProfileId === null) {
+      setNavTrail([]);
+    } else {
+      setNavTrail((prev) => {
+        const top = prev[prev.length - 1];
+        if (top && top.tab === activeTab && top.viewedProfileId === viewedProfileId) {
+          return prev;
+        }
+        return [...prev.slice(-11), { tab: activeTab, viewedProfileId }];
+      });
+    }
+    setActiveTab(nextTab);
+    setViewedProfileId(nextProfileId);
+  };
+
+  const openUserProfile = (uid: string) => {
+    const nextId = currentUser && uid === currentUser.id ? null : uid;
+    navigateToScreen('profile', nextId);
+  };
+
+  const stepBackFromProfileOrSearch = () => {
+    const previous = navTrail[navTrail.length - 1];
+    if (previous) {
+      const remainingDepth = Math.max(0, navTrail.length - 1);
+      setNavTrail((prev) => prev.slice(0, -1));
+      setActiveTab(previous.tab);
+      setViewedProfileId(previous.viewedProfileId);
+      if (remainingDepth >= 6) return false;
+      return;
+    }
+    if (viewedProfileId !== null) {
+      setViewedProfileId(null);
+      setActiveTab('profile');
+      return;
+    }
+    setActiveTab('home');
+    setViewedProfileId(null);
+  };
 
   // Pause all home feed videos whenever leaving home or opening any fullscreen overlay/modal
   useEffect(() => {
@@ -690,19 +734,38 @@ export default function App() {
     repostTargetPost,
   ]);
 
-  // Hardware Back button / browser popstate LIFO closing for Reels + all modals & views
+  // Hardware Back button / browser popstate LIFO navigation for Reels (2-step), Profile (step-by-step), Search & all modals
+  const nonHomeDepth =
+    Boolean(activeUid) && (activeTab === 'profile' || activeTab === 'search')
+      ? Math.max(1, navTrail.length)
+      : 0;
+
+  useBackHandler(nonHomeDepth >= 1, stepBackFromProfileOrSearch);
+  useBackHandler(nonHomeDepth >= 2, stepBackFromProfileOrSearch);
+  useBackHandler(nonHomeDepth >= 3, stepBackFromProfileOrSearch);
+  useBackHandler(nonHomeDepth >= 4, stepBackFromProfileOrSearch);
+  useBackHandler(nonHomeDepth >= 5, stepBackFromProfileOrSearch);
+  useBackHandler(nonHomeDepth >= 6, stepBackFromProfileOrSearch);
+
   useBackHandler(Boolean(activeUid) && activeTab === 'reels', () => {
-    const now = Date.now();
-    if (now - lastReelsBackPressRef.current <= 1400) {
-      lastReelsBackPressRef.current = 0;
-      setActiveTab('home');
-      setViewedProfileId(null);
-      return true;
-    }
-    lastReelsBackPressRef.current = now;
-    showToast(tr('اضغط رجوع مرة أخرى للعودة للرئيسية', 'Press back again to return Home'));
-    return false;
+    setReelsBackRefreshed(false);
+    setNavTrail([]);
+    setActiveTab('home');
+    setViewedProfileId(null);
   });
+  useBackHandler(
+    Boolean(activeUid) && activeTab === 'reels' && !reelsBackRefreshed,
+    () => {
+      setReelsBackRefreshed(true);
+      window.dispatchEvent(new CustomEvent('flosta:reels-refresh'));
+      showToast(
+        tr(
+          'تم تحديث الريلز · اضغط رجوع مرة أخرى للعودة للرئيسية',
+          'Reels refreshed · Press back again to return Home'
+        )
+      );
+    }
+  );
   useBackHandler(chatOpen, () => setChatOpen(false));
   useBackHandler(Boolean(storyViewerState), () => setStoryViewerState(null));
   useBackHandler(Boolean(commentsPostId), () => setCommentsPostId(null));
@@ -1246,7 +1309,7 @@ export default function App() {
     setNotificationsOpen(false);
     setChatOpen(false);
     setFocusedReelPostId(post.id);
-    setActiveTab('reels');
+    navigateToScreen('reels', null);
   };
 
   const savedPosts = useMemo(() => {
@@ -1345,6 +1408,7 @@ export default function App() {
     setActiveUid(user.id);
     setAddAccountOpen(false);
     setSwitchPrefillIdentifier('');
+    setNavTrail([]);
     setActiveTab('home');
     setViewedProfileId(null);
 
@@ -1395,6 +1459,7 @@ export default function App() {
     setWalletOpen(false);
     setSupportOpen(false);
     setChatOpen(false);
+    setNavTrail([]);
     setViewedProfileId(null);
     setActiveTab('home');
 
@@ -2324,18 +2389,15 @@ export default function App() {
       } else if (notif.targetId && storiesByUser[notif.targetId]?.length) {
         handleOpenUserStory(notif.targetId, notif.storyId);
       } else {
-        setViewedProfileId(notif.senderId);
-        setActiveTab('profile');
+        openUserProfile(notif.senderId);
       }
     } else if (notif.type === 'follow_request') {
-      setViewedProfileId(null);
-      setActiveTab('profile');
+      navigateToScreen('profile', null);
       window.setTimeout(() => {
         window.dispatchEvent(new CustomEvent('flosta:open-follow-requests'));
       }, 60);
     } else if (notif.type === 'follow') {
-      setViewedProfileId(notif.senderId);
-      setActiveTab('profile');
+      openUserProfile(notif.senderId);
     }
   };
 
@@ -2903,8 +2965,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => {
-              setActiveTab('home');
-              setViewedProfileId(null);
+              navigateToScreen('home', null);
             }}
             className="flex items-center gap-2.5 px-3 py-2 text-zinc-900 dark:text-white"
           >
@@ -2929,17 +2990,18 @@ export default function App() {
                 key={item.id}
                 type="button"
                 onClick={() => {
-                  if (activeTab === item.id) {
+                  if (activeTab === item.id && (item.id !== 'profile' || !viewedProfileId)) {
                     if (item.id === 'reels') {
                       window.dispatchEvent(new CustomEvent('flosta:reels-refresh'));
                     } else {
                       mainScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
                     }
-                  } else if (item.id === 'reels') {
+                    return;
+                  }
+                  if (item.id === 'reels') {
                     void refreshFeedAndAccountData('reels');
                   }
-                  setActiveTab(item.id as NavTab);
-                  if (item.id === 'profile') setViewedProfileId(null);
+                  navigateToScreen(item.id as NavTab, null);
                 }}
                 className={`w-full flex items-center gap-3.5 px-3 py-3 rounded-xl text-sm transition-colors ${
                   activeTab === item.id && (item.id !== 'profile' || !viewedProfileId)
@@ -3396,10 +3458,7 @@ export default function App() {
                         onBlockUser={handleToggleBlockUser}
                         onOpenStory={handleOpenUserStory}
                         onOpenReels={openPostInReels}
-                        onOpenProfile={(uid) => {
-                          setViewedProfileId(uid === currentUser.id ? null : uid);
-                          setActiveTab('profile');
-                        }}
+                        onOpenProfile={openUserProfile}
                       />
                     ))}
                     {feedRenderLimit < feedPosts.length && (
@@ -3418,10 +3477,7 @@ export default function App() {
               users={usersList}
               currentUser={currentUser}
               onToggleFollow={handleToggleFollow}
-              onOpenProfile={(uid) => {
-                setViewedProfileId(uid === currentUser.id ? null : uid);
-                setActiveTab('profile');
-              }}
+              onOpenProfile={openUserProfile}
               onOpenChat={(uid) => {
                 setChatPartnerId(uid);
                 setChatOpen(true);
@@ -3466,10 +3522,7 @@ export default function App() {
                 setCreateInitialKind(targetKind);
                 setCreateOpen(true);
               }}
-              onOpenProfile={(uid) => {
-                setViewedProfileId(uid === currentUser.id ? null : uid);
-                setActiveTab('profile');
-              }}
+              onOpenProfile={openUserProfile}
             />
           )}
 
@@ -3501,10 +3554,7 @@ export default function App() {
               }}
               onLogout={handleLogout}
               onOpenPostDetail={(p) => openPostInReels(p)}
-              onOpenProfile={(uid) => {
-                setViewedProfileId(uid === currentUser.id ? null : uid);
-                setActiveTab('profile');
-              }}
+              onOpenProfile={openUserProfile}
             />
           )}
         </AppPullToRefreshMain>
@@ -3517,8 +3567,7 @@ export default function App() {
             if (activeTab === 'home') {
               mainScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
             }
-            setActiveTab('home');
-            setViewedProfileId(null);
+            navigateToScreen('home', null);
           }}
           aria-label={tr('الرئيسية', 'Home')}
           className={`relative h-full flex items-center justify-center transition-colors ${
@@ -3533,7 +3582,7 @@ export default function App() {
 
         <button
           type="button"
-          onClick={() => setActiveTab('search')}
+          onClick={() => navigateToScreen('search', null)}
           aria-label={tr('البحث', 'Search')}
           className={`relative h-full flex items-center justify-center transition-colors ${
             activeTab === 'search' ? 'text-zinc-900 dark:text-white' : 'text-zinc-400 dark:text-zinc-500'
@@ -3570,10 +3619,10 @@ export default function App() {
           onClick={() => {
             if (activeTab === 'reels') {
               window.dispatchEvent(new CustomEvent('flosta:reels-refresh'));
-            } else {
-              void refreshFeedAndAccountData('reels');
+              return;
             }
-            setActiveTab('reels');
+            void refreshFeedAndAccountData('reels');
+            navigateToScreen('reels', null);
           }}
           aria-label={tr('الريلز', 'Reels')}
           className={`relative h-full flex items-center justify-center transition-colors ${
@@ -3591,9 +3640,9 @@ export default function App() {
           onClick={() => {
             if (activeTab === 'profile' && !viewedProfileId) {
               mainScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+              return;
             }
-            setViewedProfileId(null);
-            setActiveTab('profile');
+            navigateToScreen('profile', null);
           }}
           aria-label={tr('الملف الشخصي', 'Profile')}
           className="relative h-full flex items-center justify-center"
@@ -3644,8 +3693,7 @@ export default function App() {
           onBlockUser={handleToggleBlockUser}
           onOpenProfile={(uid) => {
             setCommentsPostId(null);
-            setViewedProfileId(uid === currentUser.id ? null : uid);
-            setActiveTab('profile');
+            openUserProfile(uid);
           }}
         />
       )}
@@ -3680,8 +3728,8 @@ export default function App() {
           onBlockUser={handleToggleBlockUser}
           onOpenReport={setReportTarget}
           onOpenProfile={(uid) => {
-            setViewedProfileId(uid === currentUser.id ? null : uid);
-            setActiveTab('profile');
+            setStoryViewerState(null);
+            openUserProfile(uid);
           }}
         />
       )}
@@ -3699,8 +3747,8 @@ export default function App() {
           onClose={() => setChatOpen(false)}
           onStartCall={handleStartCall}
           onOpenProfile={(uid) => {
-            setViewedProfileId(uid === currentUser.id ? null : uid);
-            setActiveTab('profile');
+            setChatOpen(false);
+            openUserProfile(uid);
           }}
           onOpenStory={(ownerId, storyId) => {
             setChatOpen(false);
@@ -3762,8 +3810,8 @@ export default function App() {
           usersMap={usersMap}
           onClose={() => setAdminRoomOpen(false)}
           onOpenProfile={(uid) => {
-            setViewedProfileId(uid === currentUser.id ? null : uid);
-            setActiveTab('profile');
+            setAdminRoomOpen(false);
+            openUserProfile(uid);
           }}
         />
       )}
@@ -4277,8 +4325,7 @@ export default function App() {
               onOpenReels={openPostInReels}
               onOpenProfile={(uid) => {
                 setDetailPostId(null);
-                setViewedProfileId(uid === currentUser.id ? null : uid);
-                setActiveTab('profile');
+                openUserProfile(uid);
               }}
             />
           </div>

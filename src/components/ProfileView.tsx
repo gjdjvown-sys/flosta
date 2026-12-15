@@ -125,6 +125,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [followSearch, setFollowSearch] = useState('');
   const [privacySaving, setPrivacySaving] = useState(false);
 
+  useEffect(() => {
+    setTab('posts');
+  }, [profileUser.id]);
+
+  useBackHandler(tab !== 'posts', () => setTab('posts'));
   useBackHandler(switcherOpen, () => setSwitcherOpen(false));
   useBackHandler(menuOpen, () => setMenuOpen(false));
   useBackHandler(editOpen, () => setEditOpen(false));
