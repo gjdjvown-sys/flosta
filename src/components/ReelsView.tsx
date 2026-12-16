@@ -16,12 +16,13 @@ import {
 import { useAppPreferences } from '../lib/preferences';
 import { sanitizeExternalHref, sanitizeMediaUrl } from '../lib/urlSafety';
 import { useBackHandler } from '../lib/backStack';
-import { FlostaUser, PostItem, ReelSoundTrack } from '../types';
+import { FlostaUser, LiveStream, PostItem, ReelSoundTrack } from '../types';
 import { Avatar, UserNameBadge } from './Avatar';
 import {
   BookmarkIcon,
   CommentIcon,
   HeartIcon,
+  LiveRadioIcon,
   LockIcon,
   MoreDotsIcon,
   RepostIcon,
@@ -34,6 +35,7 @@ import { RichMentionText } from './RichMentionText';
 interface ReelsViewProps {
   reels: PostItem[];
   postsById?: Record<string, PostItem>;
+  liveStreams?: LiveStream[];
   initialReelId?: string | null;
   usersMap: Record<string, FlostaUser>;
   currentUser: FlostaUser;
@@ -45,6 +47,8 @@ interface ReelsViewProps {
   onBlockUser: (targetUserId: string) => void;
   onOpenReport: (target: ReportTarget) => void;
   onOpenProfile: (userId: string) => void;
+  onOpenLive?: (stream: LiveStream) => void;
+  onStartLive?: () => void;
   onDeleteReel?: (reel: PostItem) => void;
   onRecordView?: (reel: PostItem) => void;
   onRepostReel?: (reel: PostItem) => void;
@@ -56,23 +60,73 @@ type TimelineSlide =
   | { kind: 'reel'; id: string; slideKey: string; reel: PostItem }
   | { kind: 'ad'; id: string; slideKey: string };
 
-// Permutes real videos per cycle so the order refreshes upon reaching the end
-function getPermutedReels(baseList: PostItem[], cycle: number): PostItem[] {
+const getCanonicalReelId = (r: PostItem) => r.repostOf?.postId || r.id;
+
+const getNormalizedMediaKey = (url?: string) => {
+  if (!url) return '';
+  return url.split('?')[0].split('#')[0].trim().toLowerCase();
+};
+
+// Permutes real videos per cycle and strictly prevents consecutive or near-consecutive repeats
+function getNonRepeatingCycleReels(
+  baseList: PostItem[],
+  cycleSeed: number,
+  previousTailCanonicalIds: string[]
+): PostItem[] {
   if (baseList.length <= 1) return baseList;
-  if (cycle === 0) return baseList;
-  const shuffled = [...baseList];
-  let seed = (cycle * 9301 + 49297) % 233280;
-  for (let i = shuffled.length - 1; i > 0; i--) {
+  const candidate = [...baseList];
+  let seed = (cycleSeed * 9301 + 49297) % 233280;
+  for (let i = candidate.length - 1; i > 0; i--) {
     seed = (seed * 9301 + 49297) % 233280;
     const j = Math.floor((seed / 233280) * (i + 1));
-    [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+    [candidate[i], candidate[j]] = [candidate[j], candidate[i]];
   }
-  return shuffled;
+
+  // Enforce a minimum spacing gap at the start of the cycle so the last items
+  // from the previous cycle never repeat back-to-back or within 1-2 slides.
+  const minGap = Math.min(candidate.length - 1, 3);
+  for (let pos = 0; pos < minGap; pos++) {
+    const neededTailCount = minGap - pos;
+    const recentPrev = previousTailCanonicalIds.slice(-neededTailCount);
+    const placedSoFar = candidate.slice(0, pos).map(getCanonicalReelId);
+    const forbidden = new Set([...recentPrev, ...placedSoFar]);
+
+    if (forbidden.has(getCanonicalReelId(candidate[pos]))) {
+      const swapIdx = candidate.findIndex(
+        (item, idx) => idx > pos && !forbidden.has(getCanonicalReelId(item))
+      );
+      if (swapIdx > pos) {
+        [candidate[pos], candidate[swapIdx]] = [candidate[swapIdx], candidate[pos]];
+      }
+    }
+  }
+  return candidate;
+}
+
+// Session-wide watched reel tracker so unseen reels always show first even across tab switches
+const sessionSeenReelIds = new Set<string>();
+
+function orderIncomingUnseenFirst(incomingIds: string[], focusCanonicalId?: string | null): string[] {
+  if (incomingIds.length <= 1) return incomingIds;
+  const unseen = incomingIds.filter((id) => !sessionSeenReelIds.has(id));
+  let combined: string[];
+  if (unseen.length === 0) {
+    sessionSeenReelIds.clear();
+    combined = incomingIds;
+  } else {
+    const seen = incomingIds.filter((id) => sessionSeenReelIds.has(id));
+    combined = [...unseen, ...seen];
+  }
+  if (focusCanonicalId && combined.includes(focusCanonicalId)) {
+    return [focusCanonicalId, ...combined.filter((id) => id !== focusCanonicalId)];
+  }
+  return combined;
 }
 
 export const ReelsView: React.FC<ReelsViewProps> = ({
   reels,
   postsById,
+  liveStreams = [],
   initialReelId = null,
   usersMap,
   currentUser,
@@ -84,6 +138,8 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
   onBlockUser,
   onOpenReport,
   onOpenProfile,
+  onOpenLive,
+  onStartLive,
   onDeleteReel,
   onRecordView,
   onRepostReel,
@@ -91,6 +147,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
   onRefresh,
 }) => {
   const { tr } = useAppPreferences();
+  const [showLivesTab, setShowLivesTab] = useState(false);
   const [muted, setMuted] = useState(false);
   const [holdPausedSlideKey, setHoldPausedSlideKey] = useState<string | null>(null);
   const [soundBadge, setSoundBadge] = useState<{ slideKey: string; muted: boolean; key: number } | null>(
@@ -104,40 +161,136 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
   const [confirmDeleteReelId, setConfirmDeleteReelId] = useState<string | null>(null);
   const [soundSheetReel, setSoundSheetReel] = useState<PostItem | null>(null);
 
-  // Number of cyclic rounds dynamically loaded (expands endlessly on scroll)
-  const [cyclesLoaded, setCyclesLoaded] = useState(3);
+  useBackHandler(showLivesTab, () => setShowLivesTab(false));
 
-  // Filter strictly for real video posts with valid media URLs
-  const realVideoReels = useMemo(() => {
-    return reels.filter(
-      (r) =>
+  // Number of cyclic rounds loaded lazily ONLY after reaching the end (starts at 1 = zero duplicates)
+  const [cyclesLoaded, setCyclesLoaded] = useState(1);
+
+  // Filter strictly for real video posts with valid media URLs, deduplicated by canonical post ID & media URL
+  const baseUniqueVideoReels = useMemo(() => {
+    const orderedCandidates = [...reels].sort((a, b) => {
+      const aIsRepost = Boolean(a?.repostOf);
+      const bIsRepost = Boolean(b?.repostOf);
+      if (aIsRepost !== bIsRepost) return aIsRepost ? 1 : -1;
+      return 0;
+    });
+
+    const seenCanonicalIds = new Set<string>();
+    const seenMediaKeys = new Set<string>();
+    const keptIds = new Set<string>();
+
+    for (const r of orderedCandidates) {
+      if (!r || !r.id) continue;
+      const isVideo =
         r.mediaType === 'video' ||
         (r.mediaUrl &&
           (r.mediaUrl.endsWith('.mp4') ||
             r.mediaUrl.endsWith('.webm') ||
-            r.mediaUrl.includes('/video/')))
-    );
+            r.mediaUrl.includes('/video/')));
+      if (!isVideo) continue;
+
+      const canonicalId = getCanonicalReelId(r);
+      const mediaKey = getNormalizedMediaKey(r.mediaUrl);
+      if (seenCanonicalIds.has(canonicalId)) continue;
+      if (mediaKey && seenMediaKeys.has(mediaKey)) continue;
+
+      seenCanonicalIds.add(canonicalId);
+      if (mediaKey) seenMediaKeys.add(mediaKey);
+      keptIds.add(r.id);
+    }
+
+    const orderedOut: PostItem[] = [];
+    for (const r of reels) {
+      if (r && keptIds.has(r.id)) {
+        orderedOut.push(r);
+        keptIds.delete(r.id);
+      }
+    }
+    return orderedOut;
   }, [reels]);
 
-  // Ensure at least 3 cycles loaded when reel source changes without resetting deeper scroll
-  useEffect(() => {
-    setCyclesLoaded((c) => Math.max(c, 3));
-  }, [realVideoReels.length]);
+  const initialCanonicalId = useMemo(() => {
+    if (!initialReelId) return null;
+    const match = reels.find((r) => r.id === initialReelId);
+    return match ? getCanonicalReelId(match) : initialReelId;
+  }, [initialReelId, reels]);
 
-  // Unified virtualized timeline with endless cycle generation and sponsored ads
+  const seenReelIdsRef = useRef<Set<string>>(new Set());
+  const lastRefreshNonceRef = useRef(refreshNonce);
+  const [orderedCanonicalIds, setOrderedCanonicalIds] = useState<string[]>(() =>
+    orderIncomingUnseenFirst(baseUniqueVideoReels.map(getCanonicalReelId), initialCanonicalId)
+  );
+
+  // Keep latest post objects by canonical ID so likes/views update live without changing slide order
+  const latestByCanonicalId = useMemo(() => {
+    const map = new Map<string, PostItem>();
+    for (const r of baseUniqueVideoReels) {
+      map.set(getCanonicalReelId(r), r);
+    }
+    return map;
+  }, [baseUniqueVideoReels]);
+
+  // Lock initial reel order in state; never reshuffle existing slides when likes/views/batches update
+  useEffect(() => {
+    const incomingIds = baseUniqueVideoReels.map(getCanonicalReelId);
+    const incomingSet = new Set(incomingIds);
+
+    if (lastRefreshNonceRef.current !== refreshNonce) {
+      lastRefreshNonceRef.current = refreshNonce;
+      seenReelIdsRef.current.clear();
+      setOrderedCanonicalIds(orderIncomingUnseenFirst(incomingIds, null));
+      return;
+    }
+
+    setOrderedCanonicalIds((prev) => {
+      if (prev.length === 0) {
+        return orderIncomingUnseenFirst(incomingIds, initialCanonicalId);
+      }
+      const retained = prev.filter((id) => incomingSet.has(id));
+      const retainedSet = new Set(retained);
+      const appended = incomingIds.filter((id) => !retainedSet.has(id));
+      if (appended.length === 0 && retained.length === prev.length) {
+        return prev;
+      }
+      return [...retained, ...appended];
+    });
+  }, [baseUniqueVideoReels, refreshNonce, initialCanonicalId]);
+
+  const orderedReels = useMemo(() => {
+    const out: PostItem[] = [];
+    for (const cid of orderedCanonicalIds) {
+      const item = latestByCanonicalId.get(cid);
+      if (item) out.push(item);
+    }
+    return out;
+  }, [orderedCanonicalIds, latestByCanonicalId]);
+
+  // Unified virtualized timeline: Cycle 0 shows every unique reel once; subsequent cycles only load
+  // when unique reels >= 2 and after exhausting all unseen reels, with strict anti-adjacency spacing.
   const timelineSlides = useMemo<TimelineSlide[]>(() => {
-    if (realVideoReels.length === 0) return [];
+    if (orderedReels.length === 0) return [];
+    const effectiveCycles = orderedReels.length <= 1 ? 1 : cyclesLoaded;
     const out: TimelineSlide[] = [];
+    const emittedCanonicalOrder: string[] = [];
     let reelCounter = 0;
 
-    for (let c = 0; c < cyclesLoaded; c++) {
-      const cycleReels = getPermutedReels(realVideoReels, c + refreshNonce);
+    for (let c = 0; c < effectiveCycles; c++) {
+      const cycleReels =
+        c === 0
+          ? orderedReels
+          : getNonRepeatingCycleReels(
+              orderedReels,
+              c + refreshNonce,
+              emittedCanonicalOrder.slice(-3)
+            );
       cycleReels.forEach((reel, idxInCycle) => {
         reelCounter++;
+        const cid = getCanonicalReelId(reel);
+        emittedCanonicalOrder.push(cid);
         out.push({
           kind: 'reel',
           id: reel.id,
-          slideKey: `${reel.id}__c${c}__r${refreshNonce}__${idxInCycle}`,
+          slideKey: `${cid}__c${c}__r${refreshNonce}__${idxInCycle}`,
           reel,
         });
         if (reelCounter % REELS_AD_INTERVAL === 0) {
@@ -150,11 +303,13 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
       });
     }
     return out;
-  }, [realVideoReels, cyclesLoaded, refreshNonce]);
+  }, [orderedReels, cyclesLoaded, refreshNonce]);
 
   const [activeSlideIndex, setActiveSlideIndex] = useState(() => {
-    if (!initialReelId) return 0;
-    const idx = timelineSlides.findIndex((s) => s.kind === 'reel' && s.reel.id === initialReelId);
+    if (!initialCanonicalId) return 0;
+    const idx = timelineSlides.findIndex(
+      (s) => s.kind === 'reel' && getCanonicalReelId(s.reel) === initialCanonicalId
+    );
     return idx >= 0 ? idx : 0;
   });
 
@@ -246,24 +401,24 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
   const goToSlide = useCallback(
     (nextIdx: number, animate = true) => {
       if (timelineSlides.length === 0) return;
-      if (nextIdx >= timelineSlides.length - 2) {
-        setCyclesLoaded((c) => c + 2);
+      if (orderedReels.length >= 2 && nextIdx >= timelineSlides.length - 1) {
+        setCyclesLoaded((c) => c + 1);
       }
       const clamped = Math.max(0, Math.min(timelineSlides.length - 1, nextIdx));
       activeSlideIndexRef.current = clamped;
       setActiveSlideIndex(clamped);
       applyTrackOffset(clamped, animate);
     },
-    [timelineSlides.length, applyTrackOffset]
+    [timelineSlides.length, orderedReels.length, applyTrackOffset]
   );
 
-  // Dynamically load more cycles when user scrolls within 3 slides of the end
+  // Append next cycle ONLY when user reaches the last slide (and only if >= 2 unique reels exist)
   useEffect(() => {
-    if (realVideoReels.length === 0) return;
-    if (activeSlideIndex >= timelineSlides.length - 3) {
-      setCyclesLoaded((c) => c + 2);
+    if (orderedReels.length < 2 || timelineSlides.length === 0) return;
+    if (activeSlideIndex >= timelineSlides.length - 1) {
+      setCyclesLoaded((c) => c + 1);
     }
-  }, [activeSlideIndex, timelineSlides.length, realVideoReels.length]);
+  }, [activeSlideIndex, timelineSlides.length, orderedReels.length]);
 
   // Sync track position whenever activeSlideIndex commits
   useLayoutEffect(() => {
@@ -288,9 +443,12 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
   const activeReelObj = activeSlide?.kind === 'reel' ? activeSlide.reel : null;
   const activeReelId = activeReelObj?.id || null;
 
-  // Record view immediately when active reel settles
+  // Record view & mark canonical ID as seen when active reel settles
   useEffect(() => {
     if (!activeReelObj) return;
+    const cid = getCanonicalReelId(activeReelObj);
+    seenReelIdsRef.current.add(cid);
+    sessionSeenReelIds.add(cid);
     if (!recordedViewsRef.current.has(activeReelObj.id)) {
       recordedViewsRef.current.add(activeReelObj.id);
       onRecordViewRef.current?.(activeReelObj);
@@ -301,6 +459,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
   const triggerRefresh = useCallback(() => {
     if (ptrRefreshing) return;
     setPtrRefreshing(true);
+    setCyclesLoaded(1);
     setRefreshNonce((n) => n + 1);
     const refreshTask = onRefreshRef.current
       ? Promise.resolve(onRefreshRef.current())
@@ -345,15 +504,23 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
         goToSlide(activeSlideIndex - 1, true);
       } else if (e.key === 'ArrowDown') {
         e.preventDefault();
-        if (activeSlideIndex >= timelineSlides.length - 1) {
-          setCyclesLoaded((c) => c + 2);
+        if (orderedReels.length >= 2 && activeSlideIndex >= timelineSlides.length - 1) {
+          setCyclesLoaded((c) => c + 1);
         }
         goToSlide(activeSlideIndex + 1, true);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [activeSlideIndex, confirmDeleteReelId, optionsReel, soundSheetReel, timelineSlides.length, goToSlide]);
+  }, [
+    activeSlideIndex,
+    confirmDeleteReelId,
+    optionsReel,
+    soundSheetReel,
+    timelineSlides.length,
+    orderedReels.length,
+    goToSlide,
+  ]);
 
   // Pause home feed videos on entry
   useEffect(() => {
@@ -363,28 +530,29 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
   // Jump immediately to initialReelId when arriving from a Post click
   const lastHandledInitialIdRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!initialReelId) {
+    if (!initialCanonicalId) {
       lastHandledInitialIdRef.current = null;
       return;
     }
-    if (lastHandledInitialIdRef.current === initialReelId) return;
+    if (lastHandledInitialIdRef.current === initialCanonicalId) return;
     const idx = timelineSlides.findIndex(
-      (s) => s.kind === 'reel' && s.reel.id === initialReelId
+      (s) => s.kind === 'reel' && getCanonicalReelId(s.reel) === initialCanonicalId
     );
     if (idx < 0) return;
-    lastHandledInitialIdRef.current = initialReelId;
+    lastHandledInitialIdRef.current = initialCanonicalId;
     setActiveSlideIndex(idx);
     applyTrackOffset(idx, false);
-  }, [initialReelId, timelineSlides, applyTrackOffset]);
+  }, [initialCanonicalId, timelineSlides, applyTrackOffset]);
 
-  // Single-active video media controller
+  // Single-active video media controller with 150ms delayed play to eliminate jank during scrolling
   const activeExternalAudioUrl = activeReelObj?.soundTrack?.sourceAudioUrl
     ? sanitizeMediaUrl(getCloudinaryAudioUrl(activeReelObj.soundTrack.sourceAudioUrl))
     : '';
 
   useEffect(() => {
-    const modalBlocking = Boolean(optionsReel || soundSheetReel);
+    const modalBlocking = Boolean(optionsReel || soundSheetReel || showLivesTab);
     const refsMap = videoRefs.current;
+    let playTimer: number | null = null;
 
     Object.entries(refsMap).forEach(([key, videoEl]) => {
       if (!videoEl) return;
@@ -399,16 +567,18 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
       if (holdPausedSlideKey === key) {
         videoEl.pause();
       } else {
-        const playPromise = videoEl.play();
-        if (playPromise && typeof playPromise.catch === 'function') {
-          playPromise.catch(() => {
-            if (!videoEl.muted) {
-              videoEl.muted = true;
-              setMuted(true);
-              videoEl.play().catch(() => undefined);
-            }
-          });
-        }
+        playTimer = window.setTimeout(() => {
+          const playPromise = videoEl.play();
+          if (playPromise && typeof playPromise.catch === 'function') {
+            playPromise.catch(() => {
+              if (!videoEl.muted) {
+                videoEl.muted = true;
+                setMuted(true);
+                videoEl.play().catch(() => undefined);
+              }
+            });
+          }
+        }, 150);
       }
     });
 
@@ -428,6 +598,12 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
         }
       }
     }
+
+    return () => {
+      if (playTimer !== null) {
+        window.clearTimeout(playTimer);
+      }
+    };
   }, [
     activeSlideKey,
     activeReelObj,
@@ -436,6 +612,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
     holdPausedSlideKey,
     optionsReel,
     soundSheetReel,
+    showLivesTab,
   ]);
 
   const toggleMuteWithIndicator = useCallback(
@@ -631,10 +808,10 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
 
     if (!st.isVerticalDrag) return;
 
-    // Swipe up to next video (infinite continuous scrolling)
+    // Swipe up to next video (infinite continuous scrolling when multiple reels exist)
     if (dy <= -32 || (dy <= -14 && velocity <= -0.24)) {
-      if (st.startIndex >= timelineSlides.length - 1) {
-        setCyclesLoaded((c) => c + 2);
+      if (orderedReels.length >= 2 && st.startIndex >= timelineSlides.length - 1) {
+        setCyclesLoaded((c) => c + 1);
       }
       goToSlide(st.startIndex + 1, true);
     } else if (dy >= 32 || (dy >= 14 && velocity >= 0.24)) {
@@ -661,8 +838,8 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
     wheelLockUntilRef.current = now + 220;
 
     if (e.deltaY > 0) {
-      if (activeSlideIndex >= timelineSlides.length - 1) {
-        setCyclesLoaded((c) => c + 2);
+      if (orderedReels.length >= 2 && activeSlideIndex >= timelineSlides.length - 1) {
+        setCyclesLoaded((c) => c + 1);
       }
       goToSlide(activeSlideIndex + 1, true);
     } else if (e.deltaY < 0 && activeSlideIndex > 0) {
@@ -698,6 +875,223 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
           positioning="fixed"
           topOffsetClass="top-14"
         />
+      )}
+
+      {/* TikTok-style Top Navigation Bar + Live Streams Strip */}
+      <div
+        onTouchStart={(e) => e.stopPropagation()}
+        onPointerDown={(e) => e.stopPropagation()}
+        className="absolute top-0 sm:top-4 inset-x-0 z-30 pointer-events-none"
+      >
+        <div className="bg-gradient-to-b from-black/80 via-black/45 to-transparent px-3 pt-3 pb-2.5 flex items-center justify-between gap-2 pointer-events-auto">
+          {/* LIVE TV Pill Badge (left/start like TikTok) */}
+          <button
+            type="button"
+            onClick={() => setShowLivesTab((prev) => !prev)}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-bold transition-colors active:scale-95 ${
+              showLivesTab
+                ? 'bg-rose-600 border-rose-500 text-white shadow-lg shadow-rose-600/30'
+                : 'bg-black/60 border-white/20 text-white hover:bg-black/80'
+            }`}
+          >
+            <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse shrink-0" />
+            <LiveRadioIcon className="w-3.5 h-3.5 shrink-0" />
+            <span>LIVE</span>
+            {liveStreams.length > 0 && (
+              <span className="px-1.5 py-[1px] rounded-full bg-rose-500 text-white text-[10px] font-mono-num leading-tight">
+                {liveStreams.length}
+              </span>
+            )}
+          </button>
+
+          {/* Center TikTok Tabs: LIVE | For You */}
+          <div className="flex items-center gap-5">
+            <button
+              type="button"
+              onClick={() => setShowLivesTab(true)}
+              className={`relative py-1 text-sm font-display font-bold transition-colors ${
+                showLivesTab ? 'text-white' : 'text-white/65 hover:text-white'
+              }`}
+            >
+              {tr('البثوث المباشرة', 'LIVE')}
+              {showLivesTab && (
+                <span className="absolute -bottom-0.5 inset-x-1 h-0.5 rounded-full bg-white" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowLivesTab(false)}
+              className={`relative py-1 text-sm font-display font-bold transition-colors ${
+                !showLivesTab ? 'text-white' : 'text-white/65 hover:text-white'
+              }`}
+            >
+              {tr('لك', 'For You')}
+              {!showLivesTab && (
+                <span className="absolute -bottom-0.5 inset-x-1 h-0.5 rounded-full bg-white" />
+              )}
+            </button>
+          </div>
+
+          {/* Go Live Action Button */}
+          {onStartLive ? (
+            <button
+              type="button"
+              onClick={onStartLive}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-600/90 hover:bg-rose-600 text-white text-[11px] font-bold active:scale-95 transition-transform shadow-md"
+            >
+              <span>+ {tr('بث', 'Go Live')}</span>
+            </button>
+          ) : (
+            <span className="w-12" />
+          )}
+        </div>
+
+        {/* Horizontal Active Live Streams Strip right below top bar (like TikTok Live bar) */}
+        {!showLivesTab && liveStreams.length > 0 && (
+          <div className="px-3 pb-2 flex items-center gap-2.5 overflow-x-auto no-scrollbar pointer-events-auto">
+            {liveStreams.map((live) => {
+              const host = usersMap[live.hostId];
+              return (
+                <button
+                  key={live.id}
+                  type="button"
+                  onClick={() => onOpenLive?.(live)}
+                  className="shrink-0 flex items-center gap-2 pl-2.5 pr-1.5 py-1 rounded-full bg-black/70 border border-rose-500/45 hover:border-rose-400 active:scale-95 transition-transform"
+                >
+                  <div className="relative p-[1.5px] rounded-full bg-gradient-to-tr from-rose-600 via-pink-500 to-amber-500">
+                    <Avatar
+                      src={host?.avatar}
+                      name={host?.fullName || tr('مباشر', 'Live')}
+                      size="xs"
+                    />
+                  </div>
+                  <div className="text-right max-w-[92px]">
+                    <p className="text-[11px] font-bold text-white truncate leading-tight">
+                      {host?.fullName || tr('بث مباشر', 'Live')}
+                    </p>
+                    <p className="text-[9.5px] text-rose-300 font-semibold flex items-center gap-1 leading-tight">
+                      <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-pulse" />
+                      <span>{formatCompactNumber(live.viewersCount || 1)} {tr('مشاهد', 'watching')}</span>
+                    </p>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* TikTok-style Full LIVE Discovery View when LIVE tab is selected */}
+      {showLivesTab && (
+        <div
+          onTouchStart={(e) => e.stopPropagation()}
+          onPointerDown={(e) => e.stopPropagation()}
+          className="absolute inset-0 sm:inset-y-4 z-20 bg-zinc-950 sm:rounded-2xl sm:border sm:border-zinc-800 pt-16 pb-4 px-3.5 flex flex-col overflow-y-auto overscroll-y-contain"
+        >
+          <div className="flex items-center justify-between mb-3 px-0.5">
+            <div>
+              <h3 className="text-sm font-display font-bold text-white flex items-center gap-2">
+                <span className="w-2.5 h-2.5 rounded-full bg-rose-500 animate-pulse" />
+                <span>{tr('البثوث المباشرة الآن', 'LIVE Now')}</span>
+                <span className="text-xs font-mono-num text-zinc-400">({liveStreams.length})</span>
+              </h3>
+              <p className="text-[11px] text-zinc-400 mt-0.5">
+                {tr('انقر على أي بث مباشر للمشاهدة والتفاعل فوراً', 'Tap any broadcast to watch & interact live')}
+              </p>
+            </div>
+            {onStartLive && (
+              <button
+                type="button"
+                onClick={onStartLive}
+                className="px-3.5 py-1.5 rounded-xl bg-gradient-to-l from-rose-600 to-pink-600 text-white text-xs font-bold shadow-lg active:scale-95 transition-transform"
+              >
+                {tr('ابدأ بثاً مباشراً', 'Go LIVE')}
+              </button>
+            )}
+          </div>
+
+          {liveStreams.length === 0 ? (
+            <div className="flex-1 flex flex-col items-center justify-center text-center px-6 py-12">
+              <div className="w-16 h-16 rounded-full bg-rose-500/15 border border-rose-500/30 flex items-center justify-center text-rose-400 mb-3">
+                <LiveRadioIcon className="w-8 h-8" />
+              </div>
+              <p className="text-sm font-display font-bold text-white">
+                {tr('لا توجد بثوث مباشرة حالياً', 'No live streams right now')}
+              </p>
+              <p className="text-xs text-zinc-400 mt-1 max-w-xs leading-relaxed">
+                {tr(
+                  'كن أول من يفتح بثاً مباشراً الآن وتفاعل مع أصدقائك ومتابعيك!',
+                  'Be the first to go LIVE and connect with your followers right now!'
+                )}
+              </p>
+              {onStartLive && (
+                <button
+                  type="button"
+                  onClick={onStartLive}
+                  className="mt-4 px-5 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold shadow-lg active:scale-95 transition-all"
+                >
+                  {tr('بدء بث مباشر الآن', 'Start LIVE Now')}
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 gap-2.5 pb-6">
+              {liveStreams.map((live) => {
+                const host = usersMap[live.hostId];
+                const coverImg = sanitizeMediaUrl(live.hostCoverImage || host?.avatar || '');
+                return (
+                  <button
+                    key={live.id}
+                    type="button"
+                    onClick={() => onOpenLive?.(live)}
+                    className="relative aspect-[3/4] rounded-2xl overflow-hidden bg-zinc-900 border border-zinc-800 hover:border-rose-500/60 text-right group active:scale-[0.98] transition-transform"
+                  >
+                    {coverImg ? (
+                      <img
+                        src={coverImg}
+                        alt={live.title}
+                        className="absolute inset-0 w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                      />
+                    ) : (
+                      <div className="absolute inset-0 bg-gradient-to-br from-rose-950 via-zinc-900 to-black" />
+                    )}
+                    <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/25 to-black/45" />
+
+                    {/* Top LIVE + Viewers */}
+                    <div className="absolute top-2.5 inset-x-2.5 flex items-center justify-between gap-1">
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-600 text-[10px] font-bold text-white shadow">
+                        <span className="w-1.5 h-1.5 rounded-full bg-white animate-pulse" />
+                        LIVE
+                      </span>
+                      <span className="px-2 py-0.5 rounded-md bg-black/65 text-[10px] font-mono-num font-semibold text-white">
+                        👁 {formatCompactNumber(live.viewersCount || 1)}
+                      </span>
+                    </div>
+
+                    {/* Bottom Host & Title */}
+                    <div className="absolute bottom-2.5 inset-x-2.5 space-y-1">
+                      <div className="flex items-center gap-1.5">
+                        <Avatar
+                          src={host?.avatar}
+                          name={host?.fullName || tr('مباشر', 'Live')}
+                          size="xs"
+                        />
+                        <UserNameBadge
+                          name={host?.fullName || tr('مبدع فلوستا', 'Creator')}
+                          verified={host?.verified}
+                          className="text-[11px] font-bold text-white truncate"
+                        />
+                      </div>
+                      <p className="text-[11px] text-zinc-200 line-clamp-2 leading-snug">
+                        {live.title || tr('بث مباشر الآن', 'Live Broadcast')}
+                      </p>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
       )}
 
       {timelineSlides.length === 0 ? (
@@ -827,7 +1221,10 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
               return (
                 <div
                   key={slideKey}
-                  style={{ transform: `translate3d(0, ${slideIdx * 100}%, 0)` }}
+                  style={{
+                    transform: `translate3d(0, ${slideIdx * 100}%, 0) translateZ(0)`,
+                    willChange: 'transform',
+                  }}
                   onContextMenu={(e) => e.preventDefault()}
                   onPointerDown={(e) => {
                     if (e.button !== 0 && e.pointerType === 'mouse') return;
@@ -888,7 +1285,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                   onClick={() => handleTap(reel, slideKey)}
                   className="absolute inset-0 w-full h-full bg-black flex items-center justify-center overflow-hidden select-none cursor-pointer"
                 >
-                  {/* Real Video Player */}
+                  {/* Real Video Player rendered ONLY for active slide and immediate neighbors (Math.abs <= 1) */}
                   {posterSrc && !posterHiddenMap[slideKey] && (
                     <img
                       src={posterSrc}
@@ -899,46 +1296,48 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                       className="absolute inset-0 w-full h-full object-contain pointer-events-none"
                     />
                   )}
-                  <video
-                    ref={(el) => {
-                      if (el) {
-                        videoRefs.current[slideKey] = el;
-                      } else {
-                        delete videoRefs.current[slideKey];
-                      }
-                    }}
-                    src={videoSrc}
-                    poster={posterSrc || undefined}
-                    loop
-                    muted={!isCurrentSlide || muted || hasExternalSound}
-                    playsInline
-                    preload={isCurrentSlide || shouldPreloadVideo ? 'auto' : 'metadata'}
-                    onPlaying={() => {
-                      setPosterHiddenMap((prev) =>
-                        prev[slideKey] ? prev : { ...prev, [slideKey]: true }
-                      );
-                    }}
-                    onLoadedMetadata={(e) => {
-                      if (typeof reel.trimStart === 'number' && reel.trimStart > 0) {
-                        e.currentTarget.currentTime = reel.trimStart;
-                      }
-                    }}
-                    onTimeUpdate={(e) => {
-                      if (
-                        typeof reel.trimStart === 'number' &&
-                        typeof reel.trimEnd === 'number' &&
-                        reel.trimEnd > reel.trimStart
-                      ) {
-                        if (
-                          e.currentTarget.currentTime < reel.trimStart ||
-                          e.currentTarget.currentTime >= reel.trimEnd
-                        ) {
+                  {shouldPreloadVideo ? (
+                    <video
+                      ref={(el) => {
+                        if (el) {
+                          videoRefs.current[slideKey] = el;
+                        } else {
+                          delete videoRefs.current[slideKey];
+                        }
+                      }}
+                      src={videoSrc}
+                      poster={posterSrc || undefined}
+                      loop
+                      muted={!isCurrentSlide || muted || hasExternalSound}
+                      playsInline
+                      preload={isCurrentSlide ? 'auto' : 'metadata'}
+                      onPlaying={() => {
+                        setPosterHiddenMap((prev) =>
+                          prev[slideKey] ? prev : { ...prev, [slideKey]: true }
+                        );
+                      }}
+                      onLoadedMetadata={(e) => {
+                        if (typeof reel.trimStart === 'number' && reel.trimStart > 0) {
                           e.currentTarget.currentTime = reel.trimStart;
                         }
-                      }
-                    }}
-                    className="relative z-10 w-full h-full object-contain"
-                  />
+                      }}
+                      onTimeUpdate={(e) => {
+                        if (
+                          typeof reel.trimStart === 'number' &&
+                          typeof reel.trimEnd === 'number' &&
+                          reel.trimEnd > reel.trimStart
+                        ) {
+                          if (
+                            e.currentTarget.currentTime < reel.trimStart ||
+                            e.currentTarget.currentTime >= reel.trimEnd
+                          ) {
+                            e.currentTarget.currentTime = reel.trimStart;
+                          }
+                        }
+                      }}
+                      className="relative z-10 w-full h-full object-contain"
+                    />
+                  ) : null}
 
                   {/* Center Sound Toggle Badge */}
                   {soundBadge && soundBadge.slideKey === slideKey && (
@@ -1306,7 +1705,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
       {soundSheetReel && (() => {
         const sheetSound = getReelSoundInfo(soundSheetReel);
         if (!sheetSound) return null;
-        const usedCount = realVideoReels.filter(
+        const usedCount = baseUniqueVideoReels.filter(
           (r) =>
             r.id === sheetSound.sourceReelId ||
             r.soundTrack?.sourceReelId === sheetSound.sourceReelId

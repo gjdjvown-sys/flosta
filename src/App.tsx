@@ -3584,6 +3584,7 @@ export default function App() {
             <ReelsView
               reels={reelsForView}
               postsById={postsById}
+              liveStreams={visibleLiveStreams}
               initialReelId={focusedReelPostId}
               usersMap={mergedUsersMap}
               currentUser={currentUser}
@@ -3611,6 +3612,8 @@ export default function App() {
               onRecordView={handleRecordVideoView}
               onRepostReel={setRepostTargetPost}
               onRefresh={() => refreshFeedAndAccountData('reels')}
+              onOpenLive={(live) => setActiveLive(live)}
+              onStartLive={() => setStartLiveModalOpen(true)}
               onUseSound={(sound, targetKind) => {
                 setInitialSoundDraft(sound);
                 setInitialStoryFile(null);
@@ -4523,6 +4526,7 @@ const AppPullToRefreshMain: React.FC<AppPullToRefreshMainProps> = ({
           ? 'overflow-hidden'
           : 'overflow-y-auto overflow-x-hidden overscroll-y-contain pb-4 lg:pb-6'
       }`}
+      style={{ WebkitOverflowScrolling: 'touch' }}
     >
       {enabled && isPulling && (pullDistance > 15 || refreshing) && (
         <PullToRefreshIndicator

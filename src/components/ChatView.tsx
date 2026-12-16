@@ -447,6 +447,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const [creatingGroup, setCreatingGroup] = useState(false);
   const [renameGroupDraft, setRenameGroupDraft] = useState('');
   const [addMemberSearch, setAddMemberSearch] = useState('');
+  const [openGroupAdminMenuMemberId, setOpenGroupAdminMenuMemberId] = useState<string | null>(null);
 
   // Instagram-style message actions & batch multi-select
   const [actionMsg, setActionMsg] = useState<ChatMessage | null>(null);
@@ -1811,6 +1812,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         name: cleanedName,
         avatar: groupAvatarDraft || '',
         creatorId: currentUser.id,
+        adminIds: [currentUser.id],
         members,
         createdAt: Date.now(),
       };
@@ -1853,8 +1855,14 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
   };
 
+  const isUserGroupAdminOrCreator = (group: GroupChat, userId: string): boolean => {
+    if (!group) return false;
+    if (group.creatorId === userId) return true;
+    return Boolean(group.adminIds?.includes(userId));
+  };
+
   const handleRenameGroup = async () => {
-    if (!activeGroup || activeGroup.creatorId !== currentUser.id) return;
+    if (!activeGroup || !isUserGroupAdminOrCreator(activeGroup, currentUser.id)) return;
     const cleaned = renameGroupDraft.trim();
     if (cleaned.length < 2) return;
     await update(ref(db, `groups/${activeGroup.id}`), { name: cleaned });
@@ -1863,7 +1871,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const handleChangeActiveGroupAvatar = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
-    if (!file || !activeGroup || activeGroup.creatorId !== currentUser.id) return;
+    if (!file || !activeGroup || !isUserGroupAdminOrCreator(activeGroup, currentUser.id)) return;
     if (!isSafeUploadFile(file, 'image')) {
       setSendError('نوع الصورة غير مدعوم.');
       return;
@@ -1878,7 +1886,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   };
 
   const handleAddGroupMember = async (targetUser: FlostaUser) => {
-    if (!activeGroup || activeGroup.creatorId !== currentUser.id) return;
+    if (!activeGroup || !isUserGroupAdminOrCreator(activeGroup, currentUser.id)) return;
     const isMutualFriend = Boolean(
       currentUser.followingIds?.[targetUser.id] && targetUser.followingIds?.[currentUser.id]
     );
@@ -1901,9 +1909,39 @@ export const ChatView: React.FC<ChatViewProps> = ({
   };
 
   const handleRemoveGroupMember = async (targetUserId: string) => {
-    if (!activeGroup || activeGroup.creatorId !== currentUser.id) return;
+    if (!activeGroup || !isUserGroupAdminOrCreator(activeGroup, currentUser.id)) return;
     if (targetUserId === activeGroup.creatorId) return;
+    // Admins cannot remove other admins unless they are creator
+    const targetIsAdmin = Boolean(activeGroup.adminIds?.includes(targetUserId));
+    if (targetIsAdmin && activeGroup.creatorId !== currentUser.id) return;
+
     await remove(ref(db, `groups/${activeGroup.id}/members/${targetUserId}`));
+    if (activeGroup.adminIds?.includes(targetUserId)) {
+      const nextAdmins = activeGroup.adminIds.filter((id) => id !== targetUserId);
+      await update(ref(db, `groups/${activeGroup.id}`), { adminIds: nextAdmins });
+    }
+  };
+
+  const handleToggleGroupAdmin = async (targetUserId: string, makeAdmin: boolean) => {
+    if (!activeGroup || targetUserId === activeGroup.creatorId) return;
+    // Only creator can remove admin status of another admin, or promote
+    if (!makeAdmin && activeGroup.creatorId !== currentUser.id) return;
+    if (makeAdmin && !isUserGroupAdminOrCreator(activeGroup, currentUser.id)) return;
+
+    const currentAdmins = activeGroup.adminIds || [activeGroup.creatorId];
+    let nextAdmins = [...currentAdmins];
+    if (makeAdmin) {
+      if (!nextAdmins.includes(targetUserId)) {
+        nextAdmins.push(targetUserId);
+      }
+    } else {
+      nextAdmins = nextAdmins.filter((id) => id !== targetUserId);
+    }
+    if (!nextAdmins.includes(activeGroup.creatorId)) {
+      nextAdmins.unshift(activeGroup.creatorId);
+    }
+    await update(ref(db, `groups/${activeGroup.id}`), { adminIds: nextAdmins });
+    setOpenGroupAdminMenuMemberId(null);
   };
 
   const handleLeaveGroup = async () => {
@@ -2499,21 +2537,23 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       منشئ المجموعة: @{usersMap[activeGroup.creatorId]?.username || 'user'}
                     </p>
 
-                    {activeGroup.creatorId === currentUser.id && (
-                      <label className="text-xs font-semibold text-[#0095F6] cursor-pointer hover:underline">
-                        {uploadingGroupAvatar ? 'جاري رفع الصورة...' : 'تغيير صورة المجموعة'}
-                        <input
-                          type="file"
-                          accept="image/jpeg,image/png,image/webp,image/gif"
-                          disabled={uploadingGroupAvatar}
-                          onChange={handleChangeActiveGroupAvatar}
-                          className="hidden"
-                        />
-                      </label>
+                    {isUserGroupAdminOrCreator(activeGroup, currentUser.id) && (
+                      <div className="flex flex-col items-center gap-2">
+                        <label className="text-xs font-semibold text-[#0095F6] cursor-pointer hover:underline">
+                          {uploadingGroupAvatar ? 'جاري رفع الصورة...' : 'تغيير صورة المجموعة'}
+                          <input
+                            type="file"
+                            accept="image/jpeg,image/png,image/webp,image/gif"
+                            disabled={uploadingGroupAvatar}
+                            onChange={handleChangeActiveGroupAvatar}
+                            className="hidden"
+                          />
+                        </label>
+                      </div>
                     )}
                   </div>
 
-                  {activeGroup.creatorId === currentUser.id && (
+                  {isUserGroupAdminOrCreator(activeGroup, currentUser.id) && (
                     <div className="p-4 rounded-2xl bg-zinc-950 border border-zinc-800 space-y-3">
                       <p className="text-xs font-bold text-white">تغيير اسم المجموعة</p>
                       <div className="flex gap-2">
@@ -2539,14 +2579,22 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     <p className="text-xs font-bold text-white">
                       الأعضاء ({Object.keys(activeGroup.members || {}).length})
                     </p>
-                    <div className="space-y-2 max-h-56 overflow-y-auto">
+                    <div className="space-y-2 max-h-56 overflow-y-auto relative">
                       {Object.entries(activeGroup.members || {}).map(([uid, info]) => {
                         const memberUser = usersMap[uid];
                         if (!memberUser) return null;
+                        const isAdminOrCreator = uid === activeGroup.creatorId || Boolean(activeGroup.adminIds?.includes(uid));
+                        const isCreator = uid === activeGroup.creatorId;
+                        const canManageThisMember =
+                          isUserGroupAdminOrCreator(activeGroup, currentUser.id) &&
+                          uid !== currentUser.id &&
+                          !isCreator &&
+                          (activeGroup.creatorId === currentUser.id || !Boolean(activeGroup.adminIds?.includes(uid)));
+
                         return (
                           <div
                             key={uid}
-                            className="flex items-center justify-between gap-2 p-2 rounded-xl bg-zinc-900/70 border border-zinc-800"
+                            className="flex items-center justify-between gap-2 p-2 rounded-xl bg-zinc-900/70 border border-zinc-800 relative"
                           >
                             <button
                               type="button"
@@ -2557,37 +2605,83 @@ export const ChatView: React.FC<ChatViewProps> = ({
                               className="flex items-center gap-2.5 min-w-0 flex-1 text-right"
                             >
                               <Avatar src={memberUser.avatar} name={memberUser.fullName} size="sm" />
-                              <div className="min-w-0">
-                                <UserNameBadge
-                                  name={memberUser.fullName}
-                                  verified={memberUser.verified}
-                                  className="text-xs font-bold text-white"
-                                />
-                                <p className="text-[10px] text-zinc-400">
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5">
+                                  <UserNameBadge
+                                    name={memberUser.fullName}
+                                    verified={memberUser.verified}
+                                    className="text-xs font-bold text-white"
+                                  />
+                                  {isAdminOrCreator && (
+                                    <span className="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-400 text-[9px] font-bold">
+                                      مشرف
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="text-[10px] text-zinc-400 truncate">
                                   @{memberUser.username}
-                                  {info.role === 'creator'
-                                    ? ' · المشرف المنشئ'
+                                  {isCreator
+                                    ? ' · المنشئ'
                                     : info.status === 'requested'
                                     ? ' · بانتظار قبول الطلب'
                                     : ''}
                                 </p>
                               </div>
                             </button>
-                            {activeGroup.creatorId === currentUser.id && uid !== currentUser.id && (
-                              <button
-                                type="button"
-                                onClick={() => handleRemoveGroupMember(uid)}
-                                className="px-2.5 py-1 rounded-lg bg-rose-500/15 text-rose-400 text-[11px] font-bold"
-                              >
-                                إزالة
-                              </button>
+
+                            {canManageThisMember && (
+                              <div className="relative">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setOpenGroupAdminMenuMemberId(
+                                      openGroupAdminMenuMemberId === uid ? null : uid
+                                    )
+                                  }
+                                  className="w-8 h-8 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-300 flex items-center justify-center font-bold"
+                                  aria-label="خيارات العضو"
+                                >
+                                  ⋮
+                                </button>
+
+                                {openGroupAdminMenuMemberId === uid && (
+                                  <div className="absolute left-0 bottom-full mb-1.5 w-44 rounded-xl bg-zinc-900 border border-zinc-800 shadow-2xl py-1 z-30">
+                                    {activeGroup.creatorId === currentUser.id && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          handleToggleGroupAdmin(
+                                            uid,
+                                            !activeGroup.adminIds?.includes(uid)
+                                          )
+                                        }
+                                        className="w-full px-3 py-2 text-right text-xs text-white hover:bg-zinc-800 transition-colors"
+                                      >
+                                        {activeGroup.adminIds?.includes(uid)
+                                          ? 'إزالة الإشراف'
+                                          : 'تعيين كمشرف'}
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setOpenGroupAdminMenuMemberId(null);
+                                        handleRemoveGroupMember(uid);
+                                      }}
+                                      className="w-full px-3 py-2 text-right text-xs text-rose-400 hover:bg-zinc-800 transition-colors"
+                                    >
+                                      إزالة من المجموعة
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
                             )}
                           </div>
                         );
                       })}
                     </div>
 
-                    {activeGroup.creatorId === currentUser.id && (
+                    {isUserGroupAdminOrCreator(activeGroup, currentUser.id) && (
                       <div className="pt-2 border-t border-zinc-900 space-y-2">
                         <p className="text-xs font-bold text-zinc-300">إضافة أعضاء جدد</p>
                         <input

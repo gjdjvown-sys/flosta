@@ -341,6 +341,7 @@ export interface GroupChat {
   theme?: ChatThemeId;
   wallpapers?: Record<string, string>;
   createdAt: number;
+  adminIds?: string[];
   lastMessageText?: string;
   lastMessageAt?: number;
 }
