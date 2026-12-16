@@ -10,6 +10,9 @@ export interface FlostaUser {
   phone?: string;
   bio: string;
   avatar: string;
+  bannerUrl?: string;
+  bannerType?: 'image' | 'video';
+  bannerPositionY?: number;
   passwordHash: string;
   verified: boolean;
   verifiedAt?: number;

@@ -101,6 +101,30 @@ export function optimizeCloudinaryVideoUrl(url: string): string {
 }
 
 /**
+ * Optimizes Cloudinary banner video URLs with economical quality (/upload/f_mp4,q_auto:eco/)
+ * for fast, low-bandwidth looping behind profile headers.
+ */
+export function optimizeCloudinaryBannerVideoUrl(url: string): string {
+  if (!url || typeof url !== 'string') return url;
+  if (!url.includes('res.cloudinary.com') || !url.includes('/video/upload/')) return url;
+  if (url.includes('/video/upload/f_mp4,q_auto:eco')) return url;
+
+  const marker = '/video/upload/';
+  const idx = url.indexOf(marker);
+  if (idx === -1) return url;
+  const prefix = url.slice(0, idx + marker.length);
+  const rest = url.slice(idx + marker.length);
+  if (/^(so_|eo_|f_|q_|w_|h_|c_)/.test(rest)) {
+    const slashIdx = rest.indexOf('/');
+    if (slashIdx !== -1) {
+      const tail = rest.slice(slashIdx + 1);
+      return `${prefix}f_mp4,q_auto:eco/${tail}`;
+    }
+  }
+  return `${prefix}f_mp4,q_auto:eco/${rest}`;
+}
+
+/**
  * Derives a fast JPEG first-frame poster URL for Cloudinary videos so Android WebView
  * never flashes a gray native play icon while buffering.
  */

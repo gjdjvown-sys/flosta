@@ -1,7 +1,8 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useBackHandler } from '../lib/backStack';
 import {
   getCloudinaryVideoPosterUrl,
+  optimizeCloudinaryBannerVideoUrl,
   optimizeCloudinaryVideoUrl,
   uploadToCloudinary,
 } from '../lib/cloudinary';
@@ -155,10 +156,40 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [phone, setPhone] = useState(currentUser.phone || '');
   const [bio, setBio] = useState(currentUser.bio || '');
   const [avatar, setAvatar] = useState(currentUser.avatar);
+  const [bannerUrl, setBannerUrl] = useState(currentUser.bannerUrl || '');
+  const [bannerPreviewUrl, setBannerPreviewUrl] = useState('');
+  const [bannerType, setBannerType] = useState<'image' | 'video'>(
+    currentUser.bannerType === 'video' ? 'video' : 'image'
+  );
+  const [bannerPositionY, setBannerPositionY] = useState<number>(
+    typeof currentUser.bannerPositionY === 'number' ? currentUser.bannerPositionY : 50
+  );
   const [editIsPrivate, setEditIsPrivate] = useState(Boolean(currentUser.isPrivate));
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
+  const [uploadingBanner, setUploadingBanner] = useState(false);
   const [editError, setEditError] = useState('');
   const [saving, setSaving] = useState(false);
+  const bannerDragRef = useRef<{ startY: number; startPos: number; moved: boolean } | null>(null);
+  const bannerInputRef = useRef<HTMLInputElement | null>(null);
+  const bannerUploadSeqRef = useRef(0);
+  const bannerBlobUrlRef = useRef<string | null>(null);
+
+  const revokeBannerBlobPreview = () => {
+    if (bannerBlobUrlRef.current) {
+      URL.revokeObjectURL(bannerBlobUrlRef.current);
+      bannerBlobUrlRef.current = null;
+    }
+    setBannerPreviewUrl('');
+  };
+
+  useEffect(() => {
+    return () => {
+      if (bannerBlobUrlRef.current) {
+        URL.revokeObjectURL(bannerBlobUrlRef.current);
+        bannerBlobUrlRef.current = null;
+      }
+    };
+  }, []);
 
   const allUsersList = useMemo(
     () => Object.values(usersMap).filter((u) => !u.isBanned),
@@ -247,6 +278,120 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     }
   };
 
+  const getVideoDurationSec = (file: File): Promise<number> =>
+    new Promise((resolve, reject) => {
+      const objectUrl = URL.createObjectURL(file);
+      const video = document.createElement('video');
+      video.preload = 'metadata';
+      video.muted = true;
+      video.playsInline = true;
+      const cleanup = () => {
+        video.removeAttribute('src');
+        video.load();
+        URL.revokeObjectURL(objectUrl);
+      };
+      video.onloadedmetadata = () => {
+        const dur = Number.isFinite(video.duration) ? video.duration : 0;
+        cleanup();
+        resolve(dur);
+      };
+      video.onerror = () => {
+        cleanup();
+        reject(new Error('invalid-video'));
+      };
+      video.src = objectUrl;
+    });
+
+  const handleBannerUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    const mime = (file.type || '').toLowerCase();
+    const isVideoFile =
+      isSafeUploadFile(file, 'video') ||
+      mime.startsWith('video/') ||
+      /\.(mp4|webm|mov|m4v|3gp)$/i.test(file.name);
+    const isImageFile =
+      isSafeUploadFile(file, 'image') ||
+      (mime.startsWith('image/') && mime !== 'image/svg+xml') ||
+      (/\.(jpe?g|png|webp|gif|heic|heif)$/i.test(file.name) && mime !== 'image/svg+xml');
+
+    if (!isVideoFile && !isImageFile) {
+      setEditError(
+        tr(
+          'يرجى اختيار صورة أو فيديو صالح للبانر.',
+          'Please select a valid image or video file for the banner.'
+        )
+      );
+      return;
+    }
+
+    if (file.size > 25 * 1024 * 1024) {
+      setEditError(
+        tr(
+          'حجم ملف البانر كبير جداً (الحد الأقصى 25 ميجابايت).',
+          'Banner file is too large (max 25MB).'
+        )
+      );
+      return;
+    }
+
+    setEditError('');
+
+    if (isVideoFile) {
+      try {
+        const duration = await getVideoDurationSec(file);
+        if (duration > 10) {
+          setEditError(
+            tr(
+              'مدة فيديو البانر يجب أن لا تتجاوز 10 ثوانٍ.',
+              'Banner video duration must not exceed 10 seconds.'
+            )
+          );
+          return;
+        }
+      } catch {
+        setEditError(
+          tr(
+            'تعذر قراءة مدة الفيديو، يرجى اختيار ملف فيديو آخر.',
+            'Could not read video duration, please choose another video.'
+          )
+        );
+        return;
+      }
+    }
+
+    // Show immediate local preview right inside Edit Profile before upload completes
+    revokeBannerBlobPreview();
+    const instantObjectUrl = URL.createObjectURL(file);
+    bannerBlobUrlRef.current = instantObjectUrl;
+    setBannerPreviewUrl(instantObjectUrl);
+    setBannerType(isVideoFile ? 'video' : 'image');
+    setBannerPositionY(50);
+
+    const uploadSeq = ++bannerUploadSeqRef.current;
+    setUploadingBanner(true);
+    try {
+      const cloudUrl = await uploadToCloudinary(file, isVideoFile ? 'video' : 'image');
+      if (bannerUploadSeqRef.current !== uploadSeq) return;
+      setBannerUrl(cloudUrl);
+    } catch {
+      if (bannerUploadSeqRef.current !== uploadSeq) return;
+      revokeBannerBlobPreview();
+      setEditError(
+        tr(
+          'تعذر رفع البانر إلى التخزين السحابي.',
+          'Could not upload banner to cloud storage.'
+        )
+      );
+    } finally {
+      if (bannerUploadSeqRef.current === uploadSeq) {
+        setUploadingBanner(false);
+      }
+    }
+  };
+
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     setEditError('');
@@ -327,11 +472,15 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         }
       }
 
+      const clampedBannerY = Math.max(0, Math.min(100, Math.round(bannerPositionY)));
       const updates: Record<string, unknown> = {
         [`users/${currentUser.id}/fullName`]: effectiveFullName,
         [`users/${currentUser.id}/username`]: effectiveUsername,
         [`users/${currentUser.id}/bio`]: bio.trim(),
         [`users/${currentUser.id}/avatar`]: avatar,
+        [`users/${currentUser.id}/bannerUrl`]: bannerUrl || null,
+        [`users/${currentUser.id}/bannerType`]: bannerUrl ? bannerType : null,
+        [`users/${currentUser.id}/bannerPositionY`]: bannerUrl ? clampedBannerY : null,
         [`users/${currentUser.id}/email`]: cleanEmail || null,
         [`users/${currentUser.id}/phone`]: cleanPhone || null,
       };
@@ -385,6 +534,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         }).catch(() => undefined);
       }
 
+      revokeBannerBlobPreview();
       setEditOpen(false);
     } catch (err) {
       console.error(err);
@@ -395,12 +545,20 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   };
 
   const openEditModal = () => {
+    bannerUploadSeqRef.current += 1;
+    revokeBannerBlobPreview();
+    setUploadingBanner(false);
     setFullName(currentUser.fullName);
     setUsername(currentUser.username);
     setEmail(currentUser.email || '');
     setPhone(currentUser.phone || '');
     setBio(currentUser.bio || '');
     setAvatar(currentUser.avatar);
+    setBannerUrl(currentUser.bannerUrl || '');
+    setBannerType(currentUser.bannerType === 'video' ? 'video' : 'image');
+    setBannerPositionY(
+      typeof currentUser.bannerPositionY === 'number' ? currentUser.bannerPositionY : 50
+    );
     setEditIsPrivate(Boolean(currentUser.isPrivate));
     setEditError('');
     setEditOpen(true);
@@ -421,90 +579,124 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     }
   };
 
-  return (
-    <div className="max-w-3xl mx-auto px-3 sm:px-6 py-4">
-      {/* Top Bar of Profile */}
-      <div className="flex items-center justify-between mb-5">
-        <div className="flex items-center gap-2 min-w-0">
-          {isOwnProfile ? (
-            <button
-              type="button"
-              onClick={() => setSwitcherOpen(true)}
-              className="flex items-center gap-1.5 px-2 py-1 -ms-2 rounded-xl hover:bg-zinc-100 dark:hover:bg-zinc-900 transition-colors cursor-pointer"
-              title={tr('التبديل السريع بين الحسابات', 'Switch accounts')}
-            >
-              {isPrivateAccount && (
-                <LockIcon className="w-4 h-4 text-zinc-700 dark:text-zinc-300 shrink-0" />
-              )}
-              <UserNameBadge
-                name={`@${profileUser.username}`}
-                verified={profileUser.verified}
-                className="text-base sm:text-lg font-display font-bold text-zinc-900 dark:text-white"
-              />
-              <svg
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2.4"
-                className="w-4 h-4 text-zinc-600 dark:text-zinc-300 shrink-0"
-              >
-                <path strokeLinecap="round" strokeLinejoin="round" d="M6 9l6 6 6-6" />
-              </svg>
-            </button>
-          ) : (
-            <div className="flex items-center gap-1.5 min-w-0">
-              {isPrivateAccount && (
-                <LockIcon className="w-4 h-4 text-zinc-700 dark:text-zinc-300 shrink-0" />
-              )}
-              <UserNameBadge
-                name={`@${profileUser.username}`}
-                verified={profileUser.verified}
-                className="text-base sm:text-lg font-display font-bold text-zinc-900 dark:text-white"
-              />
-            </div>
-          )}
-        </div>
+  const safeBannerUrl = sanitizeMediaUrl(profileUser.bannerUrl);
+  const resolvedBannerPosY =
+    typeof profileUser.bannerPositionY === 'number' ? profileUser.bannerPositionY : 50;
 
-        {isOwnProfile ? (
-          <div className="flex items-center gap-1">
-            {pendingFollowRequestUsers.length > 0 && (
+  return (
+    <div className="max-w-3xl mx-auto px-3 sm:px-6 pb-4 sm:pt-3">
+      {/* Full-width 140px Profile Banner behind Profile Header & Avatar */}
+      <div className="relative -mx-3 sm:mx-0 w-[calc(100%+1.5rem)] sm:w-full h-[140px] sm:rounded-2xl overflow-hidden bg-zinc-900">
+        {safeBannerUrl ? (
+          profileUser.bannerType === 'video' ? (
+            <video
+              src={sanitizeMediaUrl(optimizeCloudinaryBannerVideoUrl(safeBannerUrl))}
+              poster={sanitizeMediaUrl(getCloudinaryVideoPosterUrl(safeBannerUrl)) || undefined}
+              muted
+              autoPlay
+              loop
+              playsInline
+              preload="metadata"
+              style={{ objectPosition: `50% ${resolvedBannerPosY}%` }}
+              className="w-full h-full object-cover"
+            />
+          ) : (
+            <img
+              src={safeBannerUrl}
+              alt={profileUser.fullName}
+              referrerPolicy="no-referrer"
+              style={{ objectPosition: `50% ${resolvedBannerPosY}%` }}
+              className="w-full h-full object-cover"
+            />
+          )
+        ) : (
+          <div className="w-full h-full bg-gradient-to-br from-[#0095F6] via-sky-600 to-indigo-700" />
+        )}
+
+        {/* Subtle dark gradient at bottom & top scrim for clear visibility of photo, name & bar */}
+        <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/20 to-black/40 pointer-events-none" />
+
+        {/* Top Bar Overlaid Cleanly on Banner */}
+        <div className="relative z-10 flex items-center justify-between px-3 sm:px-4 pt-2.5">
+          <div className="flex items-center gap-2 min-w-0">
+            {isOwnProfile ? (
               <button
                 type="button"
-                onClick={() => setFollowRequestsOpen(true)}
-                className="px-2.5 py-1.5 rounded-xl bg-[#0095F6]/15 hover:bg-[#0095F6]/25 text-[11px] font-bold text-[#0095F6] transition-colors flex items-center gap-1.5"
+                onClick={() => setSwitcherOpen(true)}
+                className="flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-black/30 hover:bg-black/50 text-white backdrop-blur-xs transition-colors cursor-pointer"
+                title={tr('التبديل السريع بين الحسابات', 'Switch accounts')}
               >
-                <span>{tr('الطلبات', 'Requests')}</span>
-                <span className="px-1.5 py-0.5 rounded-full bg-[#0095F6] text-white text-[10px] font-mono-num">
-                  {pendingFollowRequestUsers.length}
-                </span>
+                {isPrivateAccount && <LockIcon className="w-3.5 h-3.5 text-white/90 shrink-0" />}
+                <UserNameBadge
+                  name={`@${profileUser.username}`}
+                  verified={profileUser.verified}
+                  className="text-sm sm:text-base font-display font-bold text-white drop-shadow-sm"
+                />
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.4"
+                  className="w-4 h-4 text-white/85 shrink-0"
+                >
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M6 9l6 6 6-6" />
+                </svg>
               </button>
+            ) : (
+              <div className="flex items-center gap-1.5 min-w-0 px-2.5 py-1 rounded-xl bg-black/30 backdrop-blur-xs">
+                {isPrivateAccount && <LockIcon className="w-3.5 h-3.5 text-white/90 shrink-0" />}
+                <UserNameBadge
+                  name={`@${profileUser.username}`}
+                  verified={profileUser.verified}
+                  className="text-sm sm:text-base font-display font-bold text-white drop-shadow-sm"
+                />
+              </div>
             )}
+          </div>
+
+          {isOwnProfile ? (
+            <div className="flex items-center gap-1.5">
+              {pendingFollowRequestUsers.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setFollowRequestsOpen(true)}
+                  className="px-2.5 py-1.5 rounded-xl bg-black/45 hover:bg-black/65 text-[11px] font-bold text-white transition-colors flex items-center gap-1.5 backdrop-blur-xs"
+                >
+                  <span>{tr('الطلبات', 'Requests')}</span>
+                  <span className="px-1.5 py-0.5 rounded-full bg-[#0095F6] text-white text-[10px] font-mono-num">
+                    {pendingFollowRequestUsers.length}
+                  </span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setMenuOpen(true)}
+                aria-label={tr('القائمة', 'Menu')}
+                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl bg-black/30 hover:bg-black/50 text-white backdrop-blur-xs transition-colors"
+              >
+                <MenuLinesIcon className="w-5 h-5" />
+              </button>
+            </div>
+          ) : (
             <button
               type="button"
-              onClick={() => setMenuOpen(true)}
-              aria-label={tr('القائمة', 'Menu')}
-              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-zinc-900 dark:text-white hover:bg-zinc-100 dark:hover:bg-zinc-900 transition-colors"
+              onClick={() => setOtherOptionsOpen(true)}
+              aria-label={tr('خيارات الحساب', 'Account options')}
+              className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl bg-black/30 hover:bg-black/50 text-white backdrop-blur-xs transition-colors"
             >
-              <MenuLinesIcon className="w-6 h-6" />
+              <MoreDotsIcon className="w-5 h-5" />
             </button>
-          </div>
-        ) : (
-          <button
-            type="button"
-            onClick={() => setOtherOptionsOpen(true)}
-            aria-label={tr('خيارات الحساب', 'Account options')}
-            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-zinc-600 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-white hover:bg-zinc-100 dark:hover:bg-zinc-900 transition-colors"
-          >
-            <MoreDotsIcon className="w-6 h-6" />
-          </button>
-        )}
+          )}
+        </div>
       </div>
 
-      {/* Header Stats */}
-      <div className="flex items-center gap-5 sm:gap-8 mb-4">
-        <Avatar src={profileUser.avatar} name={profileUser.fullName} size="xl" />
+      {/* Header Stats with Overlapping Profile Avatar */}
+      <div className="flex items-end sm:items-center gap-4 sm:gap-8 mb-4 -mt-10 relative z-10 px-1">
+        <div className="rounded-full p-1 bg-white dark:bg-black shrink-0 shadow-md">
+          <Avatar src={profileUser.avatar} name={profileUser.fullName} size="xl" />
+        </div>
 
-        <div className="flex-1 grid grid-cols-3 text-center gap-2">
+        <div className="flex-1 grid grid-cols-3 text-center gap-2 pt-11">
           <div>
             <p className="text-base sm:text-lg font-bold text-zinc-900 dark:text-white font-mono-num">
               {canViewContent ? userPosts.length + userReels.length : 0}
@@ -1180,6 +1372,158 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 </label>
               </div>
 
+              {/* Profile Banner (Direct One-Tap Picker + Instant Inline Preview + Crop Slider) */}
+              {(() => {
+                const activeEditBannerSrc = bannerPreviewUrl || sanitizeMediaUrl(bannerUrl);
+                return (
+                  <div className="p-3 rounded-xl bg-zinc-50 dark:bg-zinc-900/70 border border-zinc-200 dark:border-zinc-800 space-y-2.5">
+                    <input
+                      ref={bannerInputRef}
+                      type="file"
+                      accept="image/*,video/*"
+                      onChange={handleBannerUpload}
+                      className="hidden"
+                    />
+
+                    <div className="flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        disabled={uploadingBanner}
+                        onClick={() => bannerInputRef.current?.click()}
+                        className="text-xs font-semibold text-[#0095F6] hover:underline disabled:opacity-60"
+                      >
+                        {uploadingBanner
+                          ? tr('جاري رفع البانر...', 'Uploading banner...')
+                          : tr('تغيير البانر', 'Change Banner')}
+                      </button>
+
+                      {activeEditBannerSrc && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            bannerUploadSeqRef.current += 1;
+                            revokeBannerBlobPreview();
+                            setUploadingBanner(false);
+                            setBannerUrl('');
+                            setBannerPositionY(50);
+                          }}
+                          className="text-xs font-semibold text-rose-500 dark:text-rose-400 hover:underline"
+                        >
+                          {tr('إزالة البانر', 'Remove Banner')}
+                        </button>
+                      )}
+                    </div>
+
+                    {activeEditBannerSrc ? (
+                      <>
+                        <div
+                          onPointerDown={(e) => {
+                            e.currentTarget.setPointerCapture(e.pointerId);
+                            bannerDragRef.current = {
+                              startY: e.clientY,
+                              startPos: bannerPositionY,
+                              moved: false,
+                            };
+                          }}
+                          onPointerMove={(e) => {
+                            if (!bannerDragRef.current) return;
+                            const deltaY = e.clientY - bannerDragRef.current.startY;
+                            if (Math.abs(deltaY) > 3) {
+                              bannerDragRef.current.moved = true;
+                            }
+                            const nextPos = Math.max(
+                              0,
+                              Math.min(100, Math.round(bannerDragRef.current.startPos - deltaY * 0.55))
+                            );
+                            setBannerPositionY(nextPos);
+                          }}
+                          onPointerUp={() => {
+                            const wasMoved = Boolean(bannerDragRef.current?.moved);
+                            bannerDragRef.current = null;
+                            if (!wasMoved && !uploadingBanner) {
+                              bannerInputRef.current?.click();
+                            }
+                          }}
+                          onPointerCancel={() => {
+                            bannerDragRef.current = null;
+                          }}
+                          className="relative w-full h-[140px] rounded-xl overflow-hidden bg-zinc-900 border border-zinc-200 dark:border-zinc-700 touch-none cursor-ns-resize select-none"
+                        >
+                          {bannerType === 'video' ? (
+                            <video
+                              src={
+                                bannerPreviewUrl
+                                  ? bannerPreviewUrl
+                                  : sanitizeMediaUrl(optimizeCloudinaryBannerVideoUrl(activeEditBannerSrc))
+                              }
+                              poster={
+                                bannerPreviewUrl
+                                  ? undefined
+                                  : sanitizeMediaUrl(getCloudinaryVideoPosterUrl(activeEditBannerSrc)) || undefined
+                              }
+                              muted
+                              autoPlay
+                              loop
+                              playsInline
+                              preload="metadata"
+                              style={{ objectPosition: `50% ${bannerPositionY}%` }}
+                              className="w-full h-full object-cover pointer-events-none"
+                            />
+                          ) : (
+                            <img
+                              src={activeEditBannerSrc}
+                              alt={fullName}
+                              referrerPolicy="no-referrer"
+                              style={{ objectPosition: `50% ${bannerPositionY}%` }}
+                              className="w-full h-full object-cover pointer-events-none"
+                            />
+                          )}
+                          <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-transparent to-black/25 pointer-events-none" />
+                          <div className="absolute bottom-2 inset-x-2 flex items-center justify-between text-[10px] font-semibold text-white/90 pointer-events-none">
+                            <span className="px-2 py-0.5 rounded-md bg-black/50">
+                              {uploadingBanner
+                                ? tr('جاري الرفع السحابي...', 'Uploading...')
+                                : tr('اسحب للأعلى/الأسفل لضبط القص', 'Drag up/down to adjust crop')}
+                            </span>
+                            <span className="px-2 py-0.5 rounded-md bg-black/50 font-mono-num">
+                              {bannerPositionY}%
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2.5">
+                          <span className="text-[11px] text-zinc-500 dark:text-zinc-400 shrink-0">
+                            {tr('الموضع العمودي', 'Vertical Crop')}
+                          </span>
+                          <input
+                            type="range"
+                            min={0}
+                            max={100}
+                            value={bannerPositionY}
+                            onChange={(e) => setBannerPositionY(Number(e.target.value))}
+                            className="w-full accent-[#0095F6] cursor-pointer"
+                          />
+                        </div>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={uploadingBanner}
+                        onClick={() => bannerInputRef.current?.click()}
+                        className="relative w-full h-[140px] rounded-xl overflow-hidden bg-gradient-to-br from-[#0095F6]/20 via-sky-500/15 to-indigo-600/20 border border-dashed border-sky-500/45 flex flex-col items-center justify-center gap-1.5 text-center hover:border-sky-400 transition-colors cursor-pointer"
+                      >
+                        <span className="text-xs font-bold text-[#0095F6]">
+                          {tr('+ اضغط لإضافة بانر (صورة أو فيديو)', '+ Tap to add Banner (Photo or Video)')}
+                        </span>
+                        <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                          {tr('يفتح المعرض مباشرةً بلمسة واحدة', 'Opens gallery in one tap')}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                );
+              })()}
+
               {isIdentityLocked && (
                 <div className="p-2.5 rounded-xl bg-sky-500/10 border border-sky-500/30 text-[11px] text-sky-600 dark:text-sky-300 leading-relaxed">
                   {tr(
@@ -1327,13 +1671,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
               <button
                 type="submit"
-                disabled={saving || uploadingAvatar}
+                disabled={saving || uploadingAvatar || uploadingBanner}
                 className="w-full h-11 rounded-xl bg-[#0095F6] hover:bg-[#1877F2] disabled:opacity-50 text-white text-sm font-semibold transition-colors"
               >
                 {saving
                   ? tr('جاري الحفظ...', 'Saving...')
-                  : uploadingAvatar
-                  ? tr('جاري رفع الصورة...', 'Uploading...')
+                  : uploadingAvatar || uploadingBanner
+                  ? tr('جاري الرفع...', 'Uploading...')
                   : tr('حفظ التعديلات', 'Save Changes')}
               </button>
             </form>
