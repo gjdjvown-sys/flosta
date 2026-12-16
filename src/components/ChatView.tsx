@@ -517,12 +517,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
   const sidebarPtr = usePullToRefresh({
     containerRef: sidebarScrollRef,
-    enabled:
-      !createGroupOpen &&
-      !activeViewOnceMsg &&
-      !pendingMediaDraft &&
-      !noteModalOpen &&
-      !activeFriendNote,
+    enabled: false,
     threshold: 75,
     attachKey: sidebarTab,
     onRefresh: handleSidebarRefresh,

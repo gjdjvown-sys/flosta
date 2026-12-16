@@ -3394,9 +3394,16 @@ export default function App() {
         {/* Tab Views */}
         <AppPullToRefreshMain
           scrollRef={mainScrollRef}
-          enabled={false}
+          enabled={activeTab === 'profile' || activeTab === 'home'}
           activeTab={activeTab}
-          onRefresh={() => {}}
+          onRefresh={async () => {
+            if (activeTab === 'profile') {
+              await refreshFeedAndAccountData('all');
+            } else if (activeTab === 'home') {
+              setFeedRenderLimit(INITIAL_FEED_BATCH);
+              await refreshFeedAndAccountData('home');
+            }
+          }}
         >
           {activeTab === 'home' && (
             <div className="max-w-[540px] mx-auto w-full">
@@ -4507,15 +4514,14 @@ const AppPullToRefreshMain: React.FC<AppPullToRefreshMainProps> = ({
   onRefresh,
   children,
 }) => {
-  const { pullDistance, refreshing, isPulling } = usePullToRefresh({
+  const { pullDistance, refreshing } = usePullToRefresh({
     containerRef: scrollRef,
     enabled,
-    threshold: 80,
+    threshold: 64,
     attachKey: activeTab,
     onRefresh,
   });
 
-  const shiftY = refreshing ? 34 : Math.min(44, Math.round(pullDistance * 0.36));
   const isReelsTab = activeTab === 'reels';
 
   return (
@@ -4528,22 +4534,15 @@ const AppPullToRefreshMain: React.FC<AppPullToRefreshMainProps> = ({
       }`}
       style={{ WebkitOverflowScrolling: 'touch' }}
     >
-      {enabled && isPulling && (pullDistance > 15 || refreshing) && (
+      {enabled && (
         <PullToRefreshIndicator
           pullDistance={pullDistance}
           refreshing={refreshing}
-          threshold={80}
-          positioning="fixed"
-          topOffsetClass={activeTab === 'home' ? 'top-16' : 'top-14'}
+          threshold={64}
+          positioning="inline"
         />
       )}
-      <div
-        className={isReelsTab ? 'flex-1 min-h-0 h-full w-full' : 'w-full'}
-        style={{
-          transform: shiftY > 0 && enabled ? `translateY(${shiftY}px)` : undefined,
-          transition: pullDistance === 0 ? 'transform 180ms ease-out' : undefined,
-        }}
-      >
+      <div className={isReelsTab ? 'flex-1 min-h-0 h-full w-full' : 'w-full'}>
         {children}
       </div>
     </main>

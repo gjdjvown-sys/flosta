@@ -12,7 +12,7 @@ function isIgnoredGestureTarget(target: EventTarget | null): boolean {
   if (!(target instanceof Element)) return false;
   return Boolean(
     target.closest(
-      'input, textarea, select, canvas, [contenteditable="true"], [data-no-ptr="true"]'
+      'input, textarea, select, canvas, [contenteditable="true"], [data-no-ptr="true"], .fixed.inset-0'
     )
   );
 }
@@ -38,7 +38,7 @@ function hasScrolledVerticalAncestor(
 export function usePullToRefresh({
   containerRef,
   enabled = true,
-  threshold = 80,
+  threshold = 64,
   onRefresh,
   attachKey,
 }: UsePullToRefreshOptions) {
@@ -61,6 +61,8 @@ export function usePullToRefresh({
 
   useEffect(() => {
     if (!enabled) {
+      refreshingRef.current = false;
+      setRefreshing(false);
       pullDistanceRef.current = 0;
       setPullDistance(0);
       return;
@@ -80,9 +82,9 @@ export function usePullToRefresh({
 
     const isAtTop = () => {
       if (targetEl) {
-        return targetEl.scrollTop <= 0;
+        return targetEl.scrollTop <= 1;
       }
-      return (window.scrollY || document.documentElement.scrollTop || 0) <= 0;
+      return (window.scrollY || document.documentElement.scrollTop || 0) <= 1;
     };
 
     const resetGesture = (permanentlyCancel = true) => {
@@ -106,7 +108,7 @@ export function usePullToRefresh({
         eligible = false;
         return;
       }
-      // Strictly require scrollTop <= 0 at touchstart AND no scrolled nested container
+      // Strictly require scrollTop <= 1 at touchstart AND no scrolled nested container
       if (!isAtTop() || hasScrolledVerticalAncestor(te.target, targetEl)) {
         eligible = false;
         directionLocked = 'none';
@@ -128,7 +130,6 @@ export function usePullToRefresh({
         return;
       }
 
-      // If user scrolled down or scrollTop is no longer <= 0, immediately abort PTR and allow natural scrolling
       if (!isAtTop() || hasScrolledVerticalAncestor(te.target, targetEl)) {
         resetGesture(true);
         return;
@@ -138,8 +139,8 @@ export function usePullToRefresh({
       const dy = te.touches[0].clientY - startY;
 
       if (directionLocked === 'none') {
-        if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
-        if (Math.abs(dx) > Math.abs(dy) * 0.9 || dy <= 0 || !isAtTop()) {
+        if (Math.abs(dx) < 10 && Math.abs(dy) < 12) return;
+        if (Math.abs(dx) > Math.abs(dy) * 0.85 || dy <= 0 || !isAtTop()) {
           directionLocked = 'horizontal';
           resetGesture(true);
           return;
@@ -148,16 +149,18 @@ export function usePullToRefresh({
       }
 
       if (directionLocked === 'vertical') {
-        if (dy <= 0 || !isAtTop()) {
-          resetGesture(true);
+        if (dy <= 12 || !isAtTop()) {
+          if (dy <= 0 || !isAtTop()) {
+            resetGesture(true);
+          }
           return;
         }
-        const rawPull = Math.min(130, Math.round(dy));
-        if (rawPull > 8 && te.cancelable) {
+        const effectivePull = Math.min(92, Math.round((dy - 12) * 0.56));
+        if (effectivePull > 4 && te.cancelable) {
           te.preventDefault();
         }
-        pullDistanceRef.current = rawPull;
-        setPullDistance(rawPull);
+        pullDistanceRef.current = effectivePull;
+        setPullDistance(effectivePull);
       }
     };
 
@@ -171,7 +174,7 @@ export function usePullToRefresh({
       eligible = false;
       directionLocked = 'none';
 
-      if (stillAtTop && finalDistance > threshold && !refreshingRef.current) {
+      if (stillAtTop && finalDistance >= threshold && !refreshingRef.current) {
         refreshingRef.current = true;
         setRefreshing(true);
         pullDistanceRef.current = threshold;
@@ -180,7 +183,7 @@ export function usePullToRefresh({
         try {
           await Promise.all([
             Promise.resolve(onRefreshRef.current?.()),
-            new Promise((resolve) => setTimeout(resolve, 480)),
+            new Promise((resolve) => setTimeout(resolve, 520)),
           ]);
         } catch (err) {
           console.error('Pull-to-refresh error:', err);
@@ -216,7 +219,7 @@ export function usePullToRefresh({
   return {
     pullDistance,
     refreshing,
-    isPulling: pullDistance > 15 || refreshing,
+    isPulling: pullDistance > 6 || refreshing,
   };
 }
 
@@ -224,32 +227,97 @@ interface PullToRefreshIndicatorProps {
   pullDistance: number;
   refreshing: boolean;
   threshold?: number;
-  positioning?: 'fixed' | 'absolute';
+  positioning?: 'fixed' | 'absolute' | 'inline';
   topOffsetClass?: string;
 }
 
 export function PullToRefreshIndicator({
   pullDistance,
   refreshing,
-  threshold = 80,
-  positioning = 'fixed',
+  threshold = 64,
+  positioning = 'inline',
   topOffsetClass,
 }: PullToRefreshIndicatorProps) {
-  const isPulling = refreshing || pullDistance > 15;
-  if (!isPulling) return null;
-
+  const isPulling = refreshing || pullDistance > 6;
   const progress = Math.min(1, pullDistance / threshold);
-  const translateY = refreshing ? 20 : Math.max(0, Math.min(54, pullDistance * 0.48));
-  const scale = refreshing ? 1 : 0.72 + progress * 0.28;
-  const opacity = refreshing ? 1 : Math.min(1, progress * 1.15);
-
-  const radius = 9.5;
+  const radius = 10.5;
   const circumference = 2 * Math.PI * radius;
   const dashLength = refreshing
     ? circumference * 0.72
-    : circumference * Math.max(0.14, progress * 0.85);
-  const rotation = refreshing ? 0 : progress * 240;
+    : circumference * Math.max(0.12, progress * 0.85);
+  const rotation = refreshing ? 0 : progress * 260;
 
+  if (positioning === 'inline') {
+    const slotHeight = refreshing
+      ? 54
+      : isPulling
+      ? Math.min(68, Math.round(pullDistance * 0.9))
+      : 0;
+    const scale = refreshing ? 1 : 0.68 + progress * 0.32;
+    const opacity = refreshing ? 1 : Math.min(1, Math.max(0, (pullDistance - 6) / 36));
+    const shouldAnimate = pullDistance === 0 || refreshing;
+
+    return (
+      <div
+        className="w-full flex items-center justify-center overflow-hidden select-none shrink-0"
+        style={{
+          height: `${slotHeight}px`,
+          opacity: slotHeight > 0 ? opacity : 0,
+          transition: shouldAnimate
+            ? 'height 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease-out'
+            : 'none',
+          pointerEvents: 'none',
+        }}
+        aria-live="polite"
+        aria-label="تحديث المحتوى"
+      >
+        {slotHeight > 0 && (
+          <div
+            style={{ transform: `scale(${scale})` }}
+            className="w-8 h-8 flex items-center justify-center"
+          >
+            <svg
+              className={`w-7 h-7 ${refreshing ? 'animate-spin' : ''}`}
+              viewBox="0 0 28 28"
+              style={{
+                transform: refreshing ? undefined : `rotate(${rotation}deg)`,
+              }}
+            >
+              <circle
+                cx="14"
+                cy="14"
+                r={radius}
+                fill="none"
+                className="stroke-zinc-200 dark:stroke-zinc-800"
+                strokeWidth="2.2"
+              />
+              <circle
+                cx="14"
+                cy="14"
+                r={radius}
+                fill="none"
+                className={
+                  progress >= 1 || refreshing
+                    ? 'stroke-[#0095F6]'
+                    : 'stroke-zinc-600 dark:stroke-zinc-300'
+                }
+                strokeWidth="2.2"
+                strokeLinecap="round"
+                strokeDasharray={`${dashLength} ${circumference}`}
+                transform="rotate(-90 14 14)"
+              />
+            </svg>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  if (!isPulling) return null;
+
+  const translateY = refreshing ? 20 : Math.max(0, Math.min(54, pullDistance * 0.48));
+  const scale = refreshing ? 1 : 0.72 + progress * 0.28;
+  const opacity = refreshing ? 1 : Math.min(1, progress * 1.15);
   const defaultTop = positioning === 'fixed' ? 'top-14' : 'top-3';
 
   return (
@@ -266,22 +334,22 @@ export function PullToRefreshIndicator({
       <div className="w-10 h-10 rounded-full bg-white/95 dark:bg-zinc-900/95 border border-zinc-200 dark:border-zinc-700/80 shadow-[0_8px_24px_rgba(0,0,0,0.22)] dark:shadow-[0_8px_24px_rgba(0,0,0,0.65)] backdrop-blur-md flex items-center justify-center">
         <svg
           className={`w-6 h-6 ${refreshing ? 'animate-spin' : ''}`}
-          viewBox="0 0 24 24"
+          viewBox="0 0 28 28"
           style={{
             transform: refreshing ? undefined : `rotate(${rotation}deg)`,
           }}
         >
           <circle
-            cx="12"
-            cy="12"
+            cx="14"
+            cy="14"
             r={radius}
             fill="none"
             className="stroke-zinc-200 dark:stroke-white/15"
             strokeWidth="2.4"
           />
           <circle
-            cx="12"
-            cy="12"
+            cx="14"
+            cy="14"
             r={radius}
             fill="none"
             className={
@@ -292,7 +360,7 @@ export function PullToRefreshIndicator({
             strokeWidth="2.4"
             strokeLinecap="round"
             strokeDasharray={`${dashLength} ${circumference}`}
-            transform="rotate(-90 12 12)"
+            transform="rotate(-90 14 14)"
           />
         </svg>
       </div>

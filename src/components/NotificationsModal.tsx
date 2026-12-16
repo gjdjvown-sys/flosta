@@ -29,7 +29,7 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
 
   const { pullDistance, refreshing, isPulling } = usePullToRefresh({
     containerRef: listScrollRef,
-    enabled: true,
+    enabled: false,
     onRefresh,
   });
 
