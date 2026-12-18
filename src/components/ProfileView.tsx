@@ -27,6 +27,7 @@ import { Avatar, UserNameBadge } from './Avatar';
 import {
   BookmarkIcon,
   CloseIcon,
+  CreateIcon,
   EyeIcon,
   GlobeIcon,
   LiveRadioIcon,
@@ -66,6 +67,7 @@ interface ProfileViewProps {
   onOpenAdminRoom?: () => void;
   onOpenSupport?: () => void;
   onStartLive: () => void;
+  onOpenCreate?: () => void;
   onSwitchAccount: (userId: string) => Promise<void>;
   onOpenAddAccount: () => void;
   onLogout: () => void;
@@ -90,6 +92,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   onOpenAdminRoom,
   onOpenSupport,
   onStartLive,
+  onOpenCreate,
   onSwitchAccount,
   onOpenAddAccount,
   onLogout,
@@ -585,77 +588,80 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
   return (
     <div className="max-w-3xl mx-auto px-3 sm:px-6 pb-4 sm:pt-3">
-      {/* Full-width 140px Profile Banner behind Profile Header & Avatar */}
+      {/* Full-width 140px Profile Banner with Fixed Top Bar Layered Above */}
       <div className="relative -mx-3 sm:mx-0 w-[calc(100%+1.5rem)] sm:w-full h-[140px] sm:rounded-2xl overflow-hidden bg-zinc-900">
-        {safeBannerUrl ? (
-          profileUser.bannerType === 'video' ? (
-            <video
-              src={sanitizeMediaUrl(optimizeCloudinaryBannerVideoUrl(safeBannerUrl))}
-              poster={sanitizeMediaUrl(getCloudinaryVideoPosterUrl(safeBannerUrl)) || undefined}
-              muted
-              autoPlay
-              loop
-              playsInline
-              preload="metadata"
-              style={{ objectPosition: `50% ${resolvedBannerPosY}%` }}
-              className="w-full h-full object-cover"
-            />
+        {/* Banner Layer (z-0, pinned absolute so it never pushes the top bar out) */}
+        <div className="absolute inset-0 z-0">
+          {safeBannerUrl ? (
+            profileUser.bannerType === 'video' ? (
+              <video
+                src={sanitizeMediaUrl(optimizeCloudinaryBannerVideoUrl(safeBannerUrl))}
+                poster={sanitizeMediaUrl(getCloudinaryVideoPosterUrl(safeBannerUrl)) || undefined}
+                muted
+                autoPlay
+                loop
+                playsInline
+                preload="metadata"
+                style={{ objectPosition: `50% ${resolvedBannerPosY}%` }}
+                className="w-full h-full object-cover"
+              />
+            ) : (
+              <img
+                src={safeBannerUrl}
+                alt={profileUser.fullName}
+                referrerPolicy="no-referrer"
+                style={{ objectPosition: `50% ${resolvedBannerPosY}%` }}
+                className="w-full h-full object-cover"
+              />
+            )
           ) : (
-            <img
-              src={safeBannerUrl}
-              alt={profileUser.fullName}
-              referrerPolicy="no-referrer"
-              style={{ objectPosition: `50% ${resolvedBannerPosY}%` }}
-              className="w-full h-full object-cover"
-            />
-          )
-        ) : (
-          <div className="w-full h-full bg-gradient-to-br from-[#0095F6] via-sky-600 to-indigo-700" />
-        )}
+            <div className="w-full h-full bg-gradient-to-br from-[#0095F6] via-sky-600 to-indigo-700" />
+          )}
 
-        {/* Subtle dark gradient at bottom & top scrim for clear visibility of photo, name & bar */}
-        <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/20 to-black/40 pointer-events-none" />
+          {/* Subtle dark gradient at bottom for avatar/name clarity */}
+          <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/15 to-transparent pointer-events-none" />
+        </div>
 
-        {/* Top Bar Overlaid Cleanly on Banner */}
-        <div className="relative z-10 flex items-center justify-between px-3 sm:px-4 pt-2.5">
+        {/* Fixed Top Bar Always Visible Over Banner (relative z-20) */}
+        <header className="relative z-20 w-full bg-gradient-to-b from-black/70 via-black/35 to-transparent flex items-center justify-between px-3 sm:px-4 pt-2.5 pb-4">
           <div className="flex items-center gap-2 min-w-0">
             {isOwnProfile ? (
               <button
                 type="button"
                 onClick={() => setSwitcherOpen(true)}
-                className="flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-black/30 hover:bg-black/50 text-white backdrop-blur-xs transition-colors cursor-pointer"
+                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-black/25 hover:bg-black/45 text-white backdrop-blur-xs transition-colors cursor-pointer min-w-0"
                 title={tr('التبديل السريع بين الحسابات', 'Switch accounts')}
               >
-                {isPrivateAccount && <LockIcon className="w-3.5 h-3.5 text-white/90 shrink-0" />}
+                {isPrivateAccount && <LockIcon className="w-3.5 h-3.5 text-white/95 shrink-0" />}
                 <UserNameBadge
                   name={`@${profileUser.username}`}
                   verified={profileUser.verified}
-                  className="text-sm sm:text-base font-display font-bold text-white drop-shadow-sm"
+                  className="text-sm sm:text-base font-display font-bold text-white drop-shadow-sm truncate"
                 />
                 <svg
                   viewBox="0 0 24 24"
                   fill="none"
                   stroke="currentColor"
                   strokeWidth="2.4"
-                  className="w-4 h-4 text-white/85 shrink-0"
+                  className="w-4 h-4 text-white/90 shrink-0"
                 >
                   <path strokeLinecap="round" strokeLinejoin="round" d="M6 9l6 6 6-6" />
                 </svg>
               </button>
             ) : (
-              <div className="flex items-center gap-1.5 min-w-0 px-2.5 py-1 rounded-xl bg-black/30 backdrop-blur-xs">
-                {isPrivateAccount && <LockIcon className="w-3.5 h-3.5 text-white/90 shrink-0" />}
+              <div className="flex items-center gap-1.5 min-w-0 px-2.5 py-1.5 rounded-xl bg-black/25 backdrop-blur-xs">
+                {isPrivateAccount && <LockIcon className="w-3.5 h-3.5 text-white/95 shrink-0" />}
                 <UserNameBadge
                   name={`@${profileUser.username}`}
                   verified={profileUser.verified}
-                  className="text-sm sm:text-base font-display font-bold text-white drop-shadow-sm"
+                  className="text-sm sm:text-base font-display font-bold text-white drop-shadow-sm truncate"
                 />
               </div>
             )}
           </div>
 
           {isOwnProfile ? (
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1.5 shrink-0">
               {pendingFollowRequestUsers.length > 0 && (
                 <button
                   type="button"
@@ -668,11 +674,21 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   </span>
                 </button>
               )}
+              {onOpenCreate && (
+                <button
+                  type="button"
+                  onClick={onOpenCreate}
+                  aria-label={tr('إنشاء محتوى جديد', 'Create new post')}
+                  className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl bg-black/25 hover:bg-black/45 text-white backdrop-blur-xs transition-colors"
+                >
+                  <CreateIcon className="w-5 h-5" />
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setMenuOpen(true)}
-                aria-label={tr('القائمة', 'Menu')}
-                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl bg-black/30 hover:bg-black/50 text-white backdrop-blur-xs transition-colors"
+                aria-label={tr('الإعدادات والنشاط', 'Settings and activity')}
+                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl bg-black/25 hover:bg-black/45 text-white backdrop-blur-xs transition-colors"
               >
                 <MenuLinesIcon className="w-5 h-5" />
               </button>
@@ -682,12 +698,12 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               type="button"
               onClick={() => setOtherOptionsOpen(true)}
               aria-label={tr('خيارات الحساب', 'Account options')}
-              className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl bg-black/30 hover:bg-black/50 text-white backdrop-blur-xs transition-colors"
+              className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl bg-black/25 hover:bg-black/45 text-white backdrop-blur-xs transition-colors shrink-0"
             >
               <MoreDotsIcon className="w-5 h-5" />
             </button>
           )}
-        </div>
+        </header>
       </div>
 
       {/* Header Stats with Overlapping Profile Avatar */}
@@ -1065,7 +1081,20 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             onClick={(e) => e.stopPropagation()}
             className="w-full sm:max-w-sm max-h-[86vh] overflow-y-auto bg-white dark:bg-zinc-950 border-t sm:border border-zinc-200 dark:border-zinc-800 rounded-t-3xl sm:rounded-2xl p-4 space-y-1.5 shadow-2xl"
           >
-            <div className="w-10 h-1 bg-zinc-300 dark:bg-zinc-700 rounded-full mx-auto mb-3 sm:hidden" />
+            <div className="w-10 h-1 bg-zinc-300 dark:bg-zinc-700 rounded-full mx-auto mb-2 sm:hidden" />
+            <div className="flex items-center justify-between px-2 pb-2 border-b border-zinc-200 dark:border-zinc-900">
+              <h3 className="text-sm font-display font-bold text-zinc-900 dark:text-white">
+                {tr('الإعدادات والنشاط', 'Settings and activity')}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setMenuOpen(false)}
+                aria-label={tr('إغلاق', 'Close')}
+                className="text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white"
+              >
+                <CloseIcon className="w-5 h-5" />
+              </button>
+            </div>
 
             {isFlostaAdmin && onOpenAdminRoom && (
               <button
@@ -1750,7 +1779,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               }}
               className="w-full h-11 rounded-xl bg-zinc-100 dark:bg-zinc-900 hover:bg-zinc-200 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-zinc-800 text-xs font-semibold text-[#0095F6] transition-colors"
             >
-              {tr('+ إضافة حساب', '+ Add Account')}
+              {tr('+ إضافة حساب جديد', '+ Add New Account')}
             </button>
           </div>
         </div>

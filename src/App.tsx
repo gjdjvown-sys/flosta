@@ -3653,6 +3653,13 @@ export default function App() {
               onOpenAdminRoom={() => setAdminRoomOpen(true)}
               onOpenSupport={() => setSupportOpen(true)}
               onStartLive={() => setStartLiveModalOpen(true)}
+              onOpenCreate={() => {
+                setInitialSoundDraft(null);
+                setInitialStoryFile(null);
+                setSharedQaDraft(null);
+                setCreateInitialKind('post');
+                setCreateOpen(true);
+              }}
               onSwitchAccount={handleSwitchAccount}
               onOpenAddAccount={() => {
                 setSwitchPrefillIdentifier('');
